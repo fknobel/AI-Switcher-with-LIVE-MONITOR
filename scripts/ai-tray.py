@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-import os, re, time, subprocess, threading, urllib.request, gi
+import os, re, json, time, subprocess, threading, urllib.request, gi
 gi.require_version("Gtk", "3.0")
 gi.require_version("AyatanaAppIndicator3", "0.1")
 from gi.repository import Gtk, GLib, AyatanaAppIndicator3
@@ -7,7 +7,9 @@ from gi.repository import Gtk, GLib, AyatanaAppIndicator3
 ICON_DIR = "/mnt/programme/Local_Ai/Basic_Config/icons"
 STRATA_LOG = "/mnt/programme/Local_Ai/strata/repo/terminal/strata-qwen4-35b-a3b-ud-q4_k_xl.log"
 MONITOR_SCRIPT = "/mnt/programme/Local_Ai/Basic_Config/ai-monitor.py"
+CONFIG_FILE = os.path.expanduser("~/.config/ai-switcher/tray_config.json")
 os.makedirs(ICON_DIR, exist_ok=True)
+os.makedirs(os.path.dirname(CONFIG_FILE), exist_ok=True)
 
 PROFILES = [
     ("qwen4-strata", "Strata Qwen4 35XL"), ("qwen4", "llama.cpp Qwen4 35XS"),
@@ -15,6 +17,18 @@ PROFILES = [
     ("deepseek-r1", "llama.cpp DeepSeek-R1 32B"), ("devstral", "llama.cpp Devstral 24B"),
     ("gpt120b", "llama.cpp gpt-oss 120B"), ("off", "AI Off (24 GB VRAM frei)"),
 ]
+
+def load_cfg():
+    try:
+        if os.path.exists(CONFIG_FILE):
+            return json.load(open(CONFIG_FILE, "r", encoding="utf-8"))
+    except Exception:
+        pass
+    return {"logging_enabled": False, "log_dir": os.path.expanduser("~")}
+
+def save_cfg(cfg):
+    os.makedirs(os.path.dirname(CONFIG_FILE), exist_ok=True)
+    json.dump(cfg, open(CONFIG_FILE, "w", encoding="utf-8"), indent=2)
 
 def ensure_badge(name, bg_color, fg_color, text):
     path = os.path.join(ICON_DIR, f"{name}.svg")
@@ -26,6 +40,7 @@ def ensure_badge(name, bg_color, fg_color, text):
 
 class AiTrayApp:
     def __init__(self):
+        self.cfg = load_cfg()
         off_icon = ensure_badge("off", "#4b5563", "#e5e7eb", "OFF")
         self.indicator = AyatanaAppIndicator3.Indicator.new_with_path("hp-z840-ai-switcher", "off", AyatanaAppIndicator3.IndicatorCategory.APPLICATION_STATUS, ICON_DIR)
         self.indicator.set_status(AyatanaAppIndicator3.IndicatorStatus.ACTIVE)
@@ -50,6 +65,12 @@ class AiTrayApp:
             item.connect("activate", self.on_select_profile, mode, title)
             menu.append(item)
         menu.append(Gtk.SeparatorMenuItem())
+
+        self.log_chk = Gtk.CheckMenuItem(label=self.get_log_label())
+        self.log_chk.set_active(bool(self.cfg.get("logging_enabled", False)))
+        self.log_chk.connect("toggled", self.on_toggle_logging)
+        menu.append(self.log_chk)
+
         mon = Gtk.MenuItem(label="Terminal Live-Monitor öffnen")
         mon.connect("activate", lambda _: [subprocess.Popen([t, "-e", f"python3 {MONITOR_SCRIPT}"]) for t in ["konsole", "gnome-terminal"] if subprocess.run(["which", t], capture_output=True).returncode == 0][:1])
         quit_item = Gtk.MenuItem(label="Applet beenden")
@@ -58,6 +79,41 @@ class AiTrayApp:
         menu.append(quit_item)
         menu.show_all()
         self.indicator.set_menu(menu)
+    def get_log_label(self):
+        d = self.cfg.get("log_dir", "")
+        short_d = os.path.basename(d) if d else "kein Ordner"
+        return f"Logging aktiv ({short_d})" if self.cfg.get("logging_enabled") else f"Logging aktivieren ({short_d})"
+
+    def choose_log_folder(self):
+        dlg = Gtk.FileChooserDialog(
+            title="Zielverzeichnis für AI-Logs wählen",
+            action=Gtk.FileChooserAction.SELECT_FOLDER,
+        )
+        dlg.add_buttons(Gtk.STOCK_CANCEL, Gtk.ResponseType.CANCEL, Gtk.STOCK_OPEN, Gtk.ResponseType.OK)
+        start_dir = self.cfg.get("log_dir")
+        if start_dir and os.path.isdir(start_dir):
+            dlg.set_current_folder(start_dir)
+        res = dlg.run()
+        folder = dlg.get_filename() if res == Gtk.ResponseType.OK else None
+        dlg.destroy()
+        while Gtk.events_pending():
+            Gtk.main_iteration()
+        return folder
+
+    def on_toggle_logging(self, widget):
+        if widget.get_active():
+            folder = self.choose_log_folder()
+            if folder:
+                self.cfg["log_dir"] = folder
+                self.cfg["logging_enabled"] = True
+            else:
+                self.cfg["logging_enabled"] = False
+                widget.set_active(False)
+        else:
+            self.cfg["logging_enabled"] = False
+        save_cfg(self.cfg)
+        self.log_chk.set_label(self.get_log_label())
+
     def on_select_profile(self, _w, mode, title):
         if self.switching: return
         self.switching, self.prev_llama_tok = True, 0.0
