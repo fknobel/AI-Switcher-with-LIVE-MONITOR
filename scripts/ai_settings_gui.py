@@ -3,6 +3,7 @@ import os, re, shutil, subprocess, gi
 gi.require_version("Gtk", "3.0")
 from gi.repository import Gtk
 from ai_config import load_config, save_config, CONFIG_PATH
+from ai_ide_sync import sync_all_ides
 
 class SettingsWindow(Gtk.Window):
     def __init__(self, on_saved=None):
@@ -132,6 +133,11 @@ class SettingsWindow(Gtk.Window):
         b_auto = Gtk.Button(label="Desktop-Autostart aktivieren (~/.config/autostart/rtx-linux-tray.desktop)")
         b_auto.connect("clicked", self._install_autostart)
         box.pack_start(b_auto, False, False, 0)
+        b_ide = Gtk.Button(label="VS Code Extensions (Cline & Continue) automatisch konfigurieren")
+        b_ide.connect("clicked", self._sync_ides)
+        box.pack_start(b_ide, False, False, 0)
+        self.ide_lbl = Gtk.Label(); self.ide_lbl.set_xalign(0)
+        box.pack_start(self.ide_lbl, False, False, 0)
         self._refresh_checks()
         return box
 
@@ -147,6 +153,10 @@ class SettingsWindow(Gtk.Window):
         for name, ok in checks:
             lines.append(f"{'✅' if ok else '❌'}  {name}")
         self.status_lbl.set_markup("\n".join(lines))
+
+    def _sync_ides(self, _btn):
+        res = sync_all_ides()
+        self.ide_lbl.set_text("✅ " + res.replace("\n", "  |  "))
 
     def _install_autostart(self, _btn):
         ad = os.path.expanduser("~/.config/autostart")
@@ -226,6 +236,11 @@ if __name__ == "__main__":
         b_auto = Gtk.Button(label="Desktop-Autostart aktivieren (~/.config/autostart/rtx-linux-tray.desktop)")
         b_auto.connect("clicked", self._install_autostart)
         box.pack_start(b_auto, False, False, 0)
+        b_ide = Gtk.Button(label="VS Code Extensions (Cline & Continue) automatisch konfigurieren")
+        b_ide.connect("clicked", self._sync_ides)
+        box.pack_start(b_ide, False, False, 0)
+        self.ide_lbl = Gtk.Label(); self.ide_lbl.set_xalign(0)
+        box.pack_start(self.ide_lbl, False, False, 0)
         self._refresh_checks()
         return box
 
@@ -241,6 +256,10 @@ if __name__ == "__main__":
         for name, ok in checks:
             lines.append(f"{'✅' if ok else '❌'}  {name}")
         self.status_lbl.set_markup("\n".join(lines))
+
+    def _sync_ides(self, _btn):
+        res = sync_all_ides()
+        self.ide_lbl.set_text("✅ " + res.replace("\n", "  |  "))
 
     def _install_autostart(self, _btn):
         ad = os.path.expanduser("~/.config/autostart")
