@@ -1,16 +1,17 @@
 # AI-Switcher with LIVE-MONITOR
 
-A lightweight, zero-overhead **Local AI Model Switcher, Smart Reverse-Proxy Router, System-Tray Applet, and Real-Time Terminal Monitor** built for Linux workstations running **llama.cpp** and **Strata Engine** side by side.
+A lightweight, zero-overhead **Local AI Model Switcher, Smart Reverse-Proxy Router, System-Tray Applet, GTK3 Settings UI, and Real-Time Terminal Monitor** built for Linux workstations running **llama.cpp** and **Strata Engine** side by side.
 
-Designed and battle-tested on an **HP Z840 Dual-Xeon Workstation** with **256 GB ECC RAM** and an **NVIDIA RTX 3090 (24 GB VRAM)** for seamless agentic coding workflows (VS Code / Cline / Continue) at **210–350+ tokens/sec**.
+Designed and battle-tested on an **HP Z840 Dual-Xeon Workstation** with **256 GB ECC RAM** and an **NVIDIA RTX 3090 (24 GB VRAM)** for seamless agentic coding workflows (VS Code / Cline / Continue) at **210–350+ tokens/sec** — while remaining fully configurable for any single- or multi-socket Linux GPU workstation.
 
 ## Key Features
 
-* **Instant Profile Switching (`ai-switch`):** Switch between multiple quantized LLMs (`Qwen4-35B-A3B`, `Gemma 4`, `DeepSeek-R1`, `Devstral`, `gpt-oss-120B`) or unload all models (`off`) to free 100% of your VRAM.
-* **Unified OpenAI-Compatible Endpoint & Auto-Rotating Session Logger (`ai-router.py` / `ai-router.service`):** Exposes a single static endpoint (`http://localhost:8085`) for IDE extensions and automatically routes requests to **Strata (`:8081`)** or **llama.cpp (`:8080`)** with a 600s timeout. Includes toggleable JSONL session logging with **automatic 4 MB log rotation**, timestamp + engine + model filenames (`ai_log_<YYYY-MM-DD_HH-MM-SS>_<engine>_<model>.jsonl`), and a central **`ai_logs_index.json`** tracking per-file **Min / Avg / Max** `TG`/`PP` speeds and token counts.
-* **Desktop System-Tray Integration (`ai-tray.py`):** GTK3 / Ayatana AppIndicator applet showing the active model badge, VRAM usage, GPU temperature, live & session **Min / Ø / Max** `TG` & `PP` (`Tok/s`), and `In`/`Out` token totals directly in your taskbar.
+* **Centralized Configuration & GTK3 Settings GUI (`ai_config.py` & `ai_settings_gui.py`):** Manage all model profiles, GGUF file paths, custom taskbar badges, ports, CPU thread counts, NUMA binding, and logging paths through `~/.config/ai-switcher/config.json` or directly via the built-in **⚙ Einstellungen & Setup...** window in the tray.
+* **1-Click Installer (`install.sh`):** Automated setup script for new systems that installs dependencies, configures passwordless `sudo` for `ai-switch`, registers desktop autostart, and launches the visual configuration wizard.
+* **Dynamic Profile Switching (`ai-switch`):** Switch between quantized LLMs (`Qwen4-35B-A3B`, `Gemma 4`, `DeepSeek-R1`, `Devstral`, `gpt-oss-120B`, or any custom GGUF added via the GUI) or unload all models (`off`) to free 100% of your VRAM.
+* **Unified OpenAI-Compatible Endpoint & Auto-Rotating Session Logger (`ai-router.py` / `ai-router.service`):** Exposes `http://localhost:8085` and routes requests to **Strata (`:8081`)** or **llama.cpp (`:8080`)** with a 600s timeout. Features toggleable JSONL session logging with **4 MB auto-rotation**, timestamp + engine + model filenames (`ai_log_<YYYY-MM-DD_HH-MM-SS>_<engine>_<model>.jsonl`), and a central **`ai_logs_index.json`** with per-file **Min / Avg / Max** `TG`/`PP` speeds and token counts.
+* **Desktop System-Tray Integration (`ai-tray.py`):** GTK3 / Ayatana AppIndicator applet with dynamic SVG badges, live & session **Min / Ø / Max** `TG` & `PP` (`Tok/s`), `In`/`Out` token totals, live menu reload, and integrated settings UI.
 * **Real-Time Terminal Monitor (`ai-monitor.py`):** Live CLI dashboard tracking GPU utilization, VRAM, temperature, **Min / Ø / Max** Prefill (`PP`) and Generation (`TG`), token totals (`In` new/reused & `Out`), and KV-cache hit rates across both backends.
-* **Automated CUDA Rebuild (`update_llama.sh`):** One-command pull and native CUDA compilation (`CMAKE_CUDA_ARCHITECTURES=86` + Flash Attention) for `llama.cpp` with automatic binary backup.
 
 ## Reference Benchmarks (RTX 3090 24 GB @ 330W / 1800 MHz / P0 Mem)
 
@@ -22,19 +23,19 @@ Designed and battle-tested on an **HP Z840 Dual-Xeon Workstation** with **256 GB
 | `gemma4-31b` | `llama.cpp` | `31B Dense` | 64K | ~476 Tok/s | **36.8 Tok/s** | — |
 | `deepseek-r1` | `llama.cpp` | `32B Q4_K_M` | 16K | ~926 Tok/s | **37.5 Tok/s** | — |
 
-## Quickstart & Installation
+## Quickstart & 1-Click Installation
 
 ```bash
-# 1. Install system dependencies (Ubuntu/Debian)
-sudo apt update && sudo apt install -y python3 python3-gi gir1.2-ayatanaappindicator3-0.1 numactl cmake ninja-build
+# Option A: Automated 1-click setup & GUI configuration wizard
+chmod +x scripts/install.sh
+./scripts/install.sh
 
-# 2. Install CLI switcher & systemd router service
+# Option B: Manual installation (Ubuntu/Debian)
+sudo apt update && sudo apt install -y python3 python3-gi gir1.2-gtk-3.0 gir1.2-ayatanaappindicator3-0.1 numactl cmake ninja-build
 sudo cp scripts/ai-switch /usr/local/bin/ai-switch
 sudo chmod +x /usr/local/bin/ai-switch scripts/*.py scripts/*.sh
 sudo cp systemd/ai-router.service /etc/systemd/system/ai-router.service
 sudo systemctl daemon-reload && sudo systemctl enable --now ai-router.service
-
-# 3. Start Desktop Tray Applet
 nohup python3 scripts/ai-tray.py >/dev/null 2>&1 &
 ```
 
@@ -46,4 +47,5 @@ ai-switch qwen4                 # Activate llama.cpp Qwen4 35B XS (Port 8080)
 ai-switch gemma4                # Activate Gemma 4 26B-A4B (Port 8080)
 ai-switch off                   # Stop all AI services & free 24 GB VRAM
 python3 scripts/ai-monitor.py   # Launch terminal live monitor
+python3 scripts/ai_settings_gui.py # Open GTK3 settings & model manager
 ```
