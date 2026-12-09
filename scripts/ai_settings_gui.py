@@ -39,9 +39,9 @@ class SettingsWindow(Gtk.Window):
         stack = Gtk.Stack()
         stack.set_transition_type(Gtk.StackTransitionType.SLIDE_LEFT_RIGHT)
         stack.set_transition_duration(180)
-        stack.add_titled(self._build_profiles_tab(), "profiles", "Modelle & Profile")
-        stack.add_titled(self._build_paths_hw_tab(), "hardware", "Pfade & Hardware")
-        stack.add_titled(self._build_setup_tab(), "setup", "Setup & IDE-Sync")
+        stack.add_titled(self._build_profiles_tab(), "profiles", "Models & Profiles")
+        stack.add_titled(self._build_paths_hw_tab(), "hardware", "Paths & Hardware")
+        stack.add_titled(self._build_setup_tab(), "setup", "Setup & IDE Sync")
 
         hb = Gtk.HeaderBar()
         hb.set_show_close_button(True)
@@ -58,14 +58,14 @@ class SettingsWindow(Gtk.Window):
 
         footer = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=10)
         footer.get_style_context().add_class("footer-bar")
-        lbl_cfg = Gtk.Label(label=f"Konfiguration: {CONFIG_PATH}")
+        lbl_cfg = Gtk.Label(label=f"Configuration: {CONFIG_PATH}")
         lbl_cfg.set_xalign(0)
         footer.pack_start(lbl_cfg, True, True, 0)
 
-        btn_close = Gtk.Button(label="Schließen")
+        btn_close = Gtk.Button(label="Close")
         btn_close.get_style_context().add_class("action-btn")
         btn_close.connect("clicked", lambda *_: self.destroy())
-        btn_save = Gtk.Button(label="✓ Speichern & Anwenden")
+        btn_save = Gtk.Button(label="✓ Save & Apply")
         btn_save.get_style_context().add_class("primary-btn")
         btn_save.connect("clicked", self._on_save)
         footer.pack_end(btn_save, False, False, 0)
@@ -83,13 +83,13 @@ class SettingsWindow(Gtk.Window):
     def _build_profiles_tab(self):
         outer = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=12)
         outer.set_border_width(14)
-        card = self._card("Aktive LLM-Profile (Doppelklick in Zelle zum Bearbeiten)")
+        card = self._card("Active LLM Profiles (Double-click cell to edit)")
         self.store = Gtk.ListStore(str, str, str, str, str, str)
         for p in self.cfg.get("profiles", []):
             self.store.append([p["id"], p["badge"], p["label"], p["engine"], p.get("pattern", ""), p.get("flags", "")])
 
         tree = Gtk.TreeView(model=self.store)
-        for idx, title in enumerate(["Profil-ID", "Badge", "Anzeigename", "Engine", "GGUF-Muster / Pfad", "Start-Flags"]):
+        for idx, title in enumerate(["Profile ID", "Badge", "Display Name", "Engine", "GGUF Pattern / Path", "Launch Flags"]):
             r = Gtk.CellRendererText(); r.set_property("editable", True)
             r.connect("edited", lambda _r, path, txt, c=idx: self.store[path].__setitem__(c, txt.strip()))
             col = Gtk.TreeViewColumn(title, r, text=idx); col.set_resizable(True)
@@ -100,9 +100,9 @@ class SettingsWindow(Gtk.Window):
         card.pack_start(sw, True, True, 0)
 
         bar = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=8)
-        b_add = Gtk.Button(label="+ GGUF-Modell hinzufügen..."); b_add.get_style_context().add_class("action-btn")
+        b_add = Gtk.Button(label="+ Add GGUF Model..."); b_add.get_style_context().add_class("action-btn")
         b_add.connect("clicked", self._on_add_gguf)
-        b_del = Gtk.Button(label="Profil entfernen"); b_del.get_style_context().add_class("action-btn")
+        b_del = Gtk.Button(label="Remove Profile"); b_del.get_style_context().add_class("action-btn")
         b_del.connect("clicked", self._on_del_profile)
         bar.pack_start(b_add, False, False, 0); bar.pack_start(b_del, False, False, 0)
         card.pack_start(bar, False, False, 0)
@@ -110,10 +110,10 @@ class SettingsWindow(Gtk.Window):
         return outer
 
     def _on_add_gguf(self, _btn):
-        dlg = Gtk.FileChooserDialog(title="GGUF-Modell wählen", parent=self, action=Gtk.FileChooserAction.OPEN)
+        dlg = Gtk.FileChooserDialog(title="Select GGUF Model", parent=self, action=Gtk.FileChooserAction.OPEN)
         dlg.add_buttons(Gtk.STOCK_CANCEL, Gtk.ResponseType.CANCEL, Gtk.STOCK_OPEN, Gtk.ResponseType.OK)
         if os.path.isdir(self.cfg["paths"]["model_dir"]): dlg.set_current_folder(self.cfg["paths"]["model_dir"])
-        flt = Gtk.FileFilter(); flt.set_name("GGUF Modelle (*.gguf)"); flt.add_pattern("*.gguf"); dlg.add_filter(flt)
+        flt = Gtk.FileFilter(); flt.set_name("GGUF Models (*.gguf)"); flt.add_pattern("*.gguf"); dlg.add_filter(flt)
         if dlg.run() == Gtk.ResponseType.OK:
             fp = dlg.get_filename()
             clean = re.sub(r'-00001-of-\d+$', '', os.path.basename(fp).replace(".gguf", ""))
@@ -132,17 +132,17 @@ class SettingsWindow(Gtk.Window):
         outer.set_border_width(14)
         self.entries = {}
 
-        c1 = self._card("Verzeichnisse & Logging")
+        c1 = self._card("Directories & Logging")
         g1 = Gtk.Grid(column_spacing=12, row_spacing=8)
-        for r, (k, lbl) in enumerate([("paths.model_dir", "Modell-Ordner"), ("paths.llama_bin", "llama-server Binary"),
-            ("paths.cache_dir", "KV-Cache Ordner"), ("paths.strata_log", "Strata Log-Datei"), ("logging.log_dir", "Session-Log Ordner")]):
+        for r, (k, lbl) in enumerate([("paths.model_dir", "Models Directory"), ("paths.llama_bin", "llama-server Binary"),
+            ("paths.cache_dir", "KV-Cache Directory"), ("paths.strata_log", "Strata Log File"), ("logging.log_dir", "Session Log Directory")]):
             sec, sub = k.split(".")
             l = Gtk.Label(label=lbl); l.set_xalign(0)
             e = Gtk.Entry(); e.set_text(str(self.cfg[sec][sub])); e.set_hexpand(True)
             self.entries[k] = e; g1.attach(l, 0, r, 1, 1); g1.attach(e, 1, r, 1, 1)
         c1.pack_start(g1, False, False, 0); outer.pack_start(c1, False, False, 0)
 
-        c2 = self._card("Ports, CPU-Threads & Automatisierung")
+        c2 = self._card("Ports, CPU Threads & Automation")
         g2 = Gtk.Grid(column_spacing=12, row_spacing=8)
         for r, (k, lbl) in enumerate([("ports.router", "Smart-Router Port"), ("ports.llamacpp", "llama.cpp Port"),
             ("ports.strata", "Strata Port"), ("hardware.threads", "CPU-Threads (-t)"), ("hardware.numa_node", "NUMA-Node"), ("logging.max_file_mb", "Log-Split (MB)")]):
@@ -152,11 +152,11 @@ class SettingsWindow(Gtk.Window):
             self.entries[k] = e; g2.attach(l, 0, r, 1, 1); g2.attach(e, 1, r, 1, 1)
         c2.pack_start(g2, False, False, 0)
 
-        self.chk_numa = Gtk.CheckButton(label="NUMA-Binding aktivieren (für Multi-Socket Workstations)")
+        self.chk_numa = Gtk.CheckButton(label="Enable NUMA binding (for multi-socket workstations)")
         self.chk_numa.set_active(bool(self.cfg["hardware"]["numa_enabled"]))
-        self.chk_strata = Gtk.CheckButton(label="Strata Engine im Monitor & Router aktivieren")
+        self.chk_strata = Gtk.CheckButton(label="Enable Strata Engine in monitor & router")
         self.chk_strata.set_active(bool(self.cfg["hardware"]["strata_enabled"]))
-        self.chk_ide_sync = Gtk.CheckButton(label="VS Code (Cline & Continue) bei Modellwechsel automatisch synchronisieren")
+        self.chk_ide_sync = Gtk.CheckButton(label="Auto-sync VS Code (Cline & Continue) on model switch")
         self.chk_ide_sync.set_active(bool(self.cfg.get("ide", {}).get("auto_sync", True)))
         for chk in (self.chk_numa, self.chk_strata, self.chk_ide_sync): c2.pack_start(chk, False, False, 0)
         outer.pack_start(c2, False, False, 0)
@@ -167,17 +167,17 @@ class SettingsWindow(Gtk.Window):
         outer = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=12)
         outer.set_border_width(14)
 
-        c1 = self._card("System-Diagnose & Dienste")
+        c1 = self._card("System Diagnostics & Services")
         self.status_lbl = Gtk.Label(); self.status_lbl.set_xalign(0)
         c1.pack_start(self.status_lbl, False, False, 0)
         outer.pack_start(c1, False, False, 0)
 
-        c2 = self._card("1-Klick Integration & IDE-Konfiguration")
-        b_auto = Gtk.Button(label="🚀 Desktop-Autostart aktivieren")
+        c2 = self._card("1-Click Integration & IDE Configuration")
+        b_auto = Gtk.Button(label="🚀 Enable Desktop Autostart")
         b_auto.get_style_context().add_class("action-btn")
         b_auto.connect("clicked", self._install_autostart)
 
-        b_ide = Gtk.Button(label="⚡ VS Code Extensions (Cline & Continue) jetzt synchronisieren")
+        b_ide = Gtk.Button(label="⚡ Sync VS Code Extensions (Cline & Continue) Now")
         b_ide.get_style_context().add_class("action-btn")
         b_ide.connect("clicked", lambda *_: self.ide_lbl.set_markup(f"<span foreground='#34d399'>✅ {sync_all_ides().replace(chr(10), '  |  ')}</span>"))
         self.ide_lbl = Gtk.Label(); self.ide_lbl.set_xalign(0)
@@ -195,11 +195,11 @@ class SettingsWindow(Gtk.Window):
             ("CLI Switcher (/usr/local/bin/ai-switch)", os.path.exists("/usr/local/bin/ai-switch")),
             ("Sudoers NOPASSWD (/etc/sudoers.d/ai-switch)", os.path.exists("/etc/sudoers.d/ai-switch")),
             ("Smart Router Service (ai-router.service)", subprocess.call(["systemctl", "is-active", "--quiet", "ai-router"]) == 0),
-            ("Desktop Autostart Eintrag", os.path.exists(os.path.expanduser("~/.config/autostart/rtx-linux-tray.desktop"))),
+            ("Desktop Autostart Entry", os.path.exists(os.path.expanduser("~/.config/autostart/rtx-linux-tray.desktop"))),
         ]
         lines = []
         for name, ok in checks:
-            badge = "<span foreground='#34d399'><b>● AKTIV</b></span>" if ok else "<span foreground='#f87171'><b>● FEHLT</b></span>"
+            badge = "<span foreground='#34d399'><b>● ACTIVE</b></span>" if ok else "<span foreground='#f87171'><b>● MISSING</b></span>"
             lines.append(f"{badge}   {name}")
         self.status_lbl.set_markup("\n".join(lines))
 

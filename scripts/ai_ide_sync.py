@@ -58,7 +58,7 @@ def sync_cline(cfg):
             cur.execute("UPDATE ItemTable SET value=? WHERE key='saoudrizwan.claude-dev'", (json.dumps(data),))
             con.commit()
         con.close()
-    return f"Cline: {base_url} | Modell: {prof['id']} | Context: {ctx_limit:,}"
+    return f"Cline: {base_url} | Model: {prof['id']} | Context: {ctx_limit:,}"
 
 def sync_continue(cfg):
     port = cfg["ports"]["router"]

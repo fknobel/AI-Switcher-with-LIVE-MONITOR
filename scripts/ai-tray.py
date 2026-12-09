@@ -67,7 +67,7 @@ class AITrayApp:
     def build_menu(self):
         self.cfg = load_config()
         m = Gtk.Menu()
-        self.lbl_model = Gtk.MenuItem(label="Status: Prüfe...")
+        self.lbl_model = Gtk.MenuItem(label="Status: Checking...")
         self.lbl_gpu = Gtk.MenuItem(label="GPU: --")
         self.lbl_tg = Gtk.MenuItem(label="TG: --")
         self.lbl_pp = Gtk.MenuItem(label="PP: --")
@@ -83,25 +83,25 @@ class AITrayApp:
             item.connect("activate", self.on_switch, p["id"], p["badge"])
             m.append(item)
 
-        it_off = Gtk.MenuItem(label="⏹ Alle KI-Dienste stoppen (VRAM frei)")
+        it_off = Gtk.MenuItem(label="⏹ Stop all AI services (Free VRAM)")
         it_off.connect("activate", self.on_switch, "off", "OFF")
         m.append(it_off)
         m.append(Gtk.SeparatorMenuItem())
 
-        self.chk_log = Gtk.CheckMenuItem(label="Logging aktivieren (4 MB Auto-Split)")
+        self.chk_log = Gtk.CheckMenuItem(label="Enable Session Logging (4 MB Auto-Split)")
         self.chk_log.set_active(bool(self.cfg["logging"].get("enabled", False)))
         self.chk_log.connect("toggled", self.on_toggle_log)
         m.append(self.chk_log)
 
-        it_mon = Gtk.MenuItem(label="📊 Terminal Live-Monitor öffnen")
+        it_mon = Gtk.MenuItem(label="📊 Open Terminal Live Monitor")
         it_mon.connect("activate", self.on_open_monitor)
         m.append(it_mon)
 
-        it_cfg = Gtk.MenuItem(label="⚙ Einstellungen & Setup...")
+        it_cfg = Gtk.MenuItem(label="⚙ Settings & Setup...")
         it_cfg.connect("activate", lambda *_: open_settings_dialog(on_saved=self.build_menu))
         m.append(it_cfg)
 
-        it_quit = Gtk.MenuItem(label="Tray beenden")
+        it_quit = Gtk.MenuItem(label="Quit Tray")
         it_quit.connect("activate", Gtk.main_quit)
         m.append(it_quit)
         m.show_all()
@@ -121,7 +121,7 @@ class AITrayApp:
     def on_toggle_log(self, widget):
         cfg = load_config()
         if widget.get_active():
-            dlg = Gtk.FileChooserDialog(title="Log-Ordner wählen", action=Gtk.FileChooserAction.SELECT_FOLDER)
+            dlg = Gtk.FileChooserDialog(title="Select Log Folder", action=Gtk.FileChooserAction.SELECT_FOLDER)
             dlg.add_buttons(Gtk.STOCK_CANCEL, Gtk.ResponseType.CANCEL, Gtk.STOCK_OPEN, Gtk.ResponseType.OK)
             if os.path.isdir(cfg["logging"]["log_dir"]): dlg.set_current_folder(cfg["logging"]["log_dir"])
             if dlg.run() == Gtk.ResponseType.OK:
@@ -152,17 +152,17 @@ class AITrayApp:
         if s_act:
             st = read_strata_stats(cfg["paths"]["strata_log"])
             self.ind.set_icon_full(ensure_svg(cfg["paths"]["icons_dir"], "35XL", "#10b981"), "Strata")
-            self.lbl_model.set_label("Aktiv: Qwen4-35B XL (Strata :8081)")
+            self.lbl_model.set_label("Active: Qwen4-35B XL (Strata :8081)")
             if st:
                 live = f"⚡ {st['last_tg']:.1f} | " if u > 25 else ""
                 self.lbl_tg.set_label(f"TG: {live}Min {st['tg'][0]:.1f} / Ø {st['tg'][1]:.1f} / Max {st['tg'][2]:.1f} Tok/s")
                 self.lbl_pp.set_label(f"PP: Min {st['pp'][0]:.0f} / Ø {st['pp'][1]:.0f} / Max {st['pp'][2]:.0f} Tok/s")
-                self.lbl_tok.set_label(f"Tokens: In {st['in_tot']:,} ({st['in_new']:,} neu) | Out {st['out']:,}")
+                self.lbl_tok.set_label(f"Tokens: In {st['in_tot']:,} ({st['in_new']:,} new) | Out {st['out']:,}")
         elif l_act:
             desc = subprocess.check_output(["systemctl", "show", "-p", "Description", "--value", cfg["services"]["llamacpp"]], text=True).strip()
             badge = next((p["badge"] for p in cfg["profiles"] if p["desc"] in desc), "LLM")
             self.ind.set_icon_full(ensure_svg(cfg["paths"]["icons_dir"], badge, "#3b82f6"), badge)
-            self.lbl_model.set_label(f"Aktiv: {desc.replace('Local AI Server - ', '')}")
+            self.lbl_model.set_label(f"Active: {desc.replace('Local AI Server - ', '')}")
             try:
                 mtxt = urllib.request.urlopen(f"http://127.0.0.1:{cfg['ports']['llamacpp']}/metrics", timeout=0.5).read().decode()
                 pt = float(re.search(r'llamacpp:tokens_predicted_total\s+([0-9.]+)', mtxt).group(1))
@@ -176,7 +176,7 @@ class AITrayApp:
                 pass
         else:
             self.ind.set_icon_full(ensure_svg(cfg["paths"]["icons_dir"], "OFF", "#475569"), "OFF")
-            self.lbl_model.set_label("Status: Kein KI-Modell aktiv (VRAM frei)")
+            self.lbl_model.set_label("Status: No AI model active (VRAM free)")
             self.lbl_tg.set_label("TG: --"); self.lbl_pp.set_label("PP: --"); self.lbl_tok.set_label("Tokens: --")
         return True
 

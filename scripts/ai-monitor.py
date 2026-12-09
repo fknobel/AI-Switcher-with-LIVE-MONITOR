@@ -81,13 +81,13 @@ try:
 
         if is_port_open(8081):
             st = parse_strata_session()
-            state = "⚡ GENERIERT..." if gpu_util > 25 else "Bereit (Idle)"
+            state = "⚡ GENERATING..." if gpu_util > 25 else "Bereit (Idle)"
             if st and not st.get("ready"):
                 c_str = f" | Cache: {st['cache']}" if st["cache"] else ""
                 print(f"  Strata (XL) : {state} ({st['reqs']} Req{c_str})")
                 print(f"    TG Tok/s  : Last {st['tg_last']:5.1f} | Min {st['tg_min']:5.1f} | Ø {st['tg_avg']:5.1f} | Max {st['tg_max']:5.1f}")
                 print(f"    PP Tok/s  : Last {st['pp_last']:6.1f} | Min {st['pp_min']:6.1f} | Ø {st['pp_avg']:6.1f} | Max {st['pp_max']:6.1f}")
-                print(f"    Tokens    : In {st['in_reused']+st['in_read']:,} ({st['in_read']:,} neu / {st['in_reused']:,} Cache) | Out {st['out_tok']:,}")
+                print(f"    Tokens    : In {st['in_reused']+st['in_read']:,} ({st['in_read']:,} new / {st['in_reused']:,} Cache) | Out {st['out_tok']:,}")
             else:
                 print(f"  Strata (XL) : {state} (warte auf ersten Request)")
         else:
