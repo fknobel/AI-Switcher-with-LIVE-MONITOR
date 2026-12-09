@@ -16,7 +16,7 @@ Designed and battle-tested on an **HP Z840 Dual-Xeon Workstation** with **256 GB
 
 | Profile | Engine | Quantization | Context | Prompt Prefill (PP) | Sustained TG | Peak TG (MTP) |
 | :--- | :--- | :--- | :---: | ---: | ---: | ---: |
-| `qwen4-strata` | Strata `q4_lite` | `UD-Q4_K_XL` | 128K | ~3,500 Tok/s | **210 – 257 Tok/s** | **353.8 Tok/s** |
+| `qwen4-strata` | Strata `q4_lite` | `UD-Q4_K_XL` | 256K (`k8v4`) | ~3,650 Tok/s | **210 – 262 Tok/s** | **353.8 Tok/s** |
 | `qwen4` | `llama.cpp` | `UD-IQ4_XS` | 128K | ~488 Tok/s | **156.5 Tok/s** | — |
 | `gemma4` | `llama.cpp` | `26B-A4B Q4_K_XL` | 128K | ~1,182 Tok/s | **127.5 Tok/s** | — |
 | `gemma4-31b` | `llama.cpp` | `31B Dense` | 64K | ~476 Tok/s | **36.8 Tok/s** | — |
