@@ -75,7 +75,7 @@ class SettingsWindow(Gtk.Window):
     def _card(self, title):
         box = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=8)
         box.get_style_context().add_class("card")
-        lbl = Gtk.Label(); lbl.set_markup(f"<b>{title}</b>"); lbl.set_xalign(0)
+        lbl = Gtk.Label(); lbl.set_markup(f"<span foreground='#38bdf8'><b>{title}</b></span>"); lbl.set_xalign(0)
         lbl.get_style_context().add_class("card-title")
         box.pack_start(lbl, False, False, 0)
         return box
