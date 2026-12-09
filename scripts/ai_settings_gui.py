@@ -121,7 +121,10 @@ class SettingsWindow(Gtk.Window):
         self.chk_strata = Gtk.CheckButton(label="Strata Engine im Monitor & Router berücksichtigen")
         self.chk_strata.set_active(bool(self.cfg["hardware"]["strata_enabled"]))
         grid.attach(self.chk_numa, 0, len(fields), 2, 1)
+        self.chk_ide_sync = Gtk.CheckButton(label="VS Code Extensions (Cline & Continue) bei Modellwechsel automatisch aktualisieren")
+        self.chk_ide_sync.set_active(bool(self.cfg.get("ide", {}).get("auto_sync", True)))
         grid.attach(self.chk_strata, 0, len(fields) + 1, 2, 1)
+        grid.attach(self.chk_ide_sync, 0, len(fields) + 2, 2, 1)
         return grid
 
     def _build_setup_tab(self):
@@ -179,6 +182,7 @@ class SettingsWindow(Gtk.Window):
             self.cfg[sec][sub] = int(val) if key in int_keys and val.isdigit() else val
         self.cfg["hardware"]["numa_enabled"] = self.chk_numa.get_active()
         self.cfg["hardware"]["strata_enabled"] = self.chk_strata.get_active()
+        self.cfg.setdefault("ide", {})["auto_sync"] = self.chk_ide_sync.get_active()
         save_config(self.cfg)
         if self.on_saved:
             self.on_saved()
@@ -224,7 +228,10 @@ if __name__ == "__main__":
         self.chk_strata = Gtk.CheckButton(label="Strata Engine im Monitor & Router berücksichtigen")
         self.chk_strata.set_active(bool(self.cfg["hardware"]["strata_enabled"]))
         grid.attach(self.chk_numa, 0, len(fields), 2, 1)
+        self.chk_ide_sync = Gtk.CheckButton(label="VS Code Extensions (Cline & Continue) bei Modellwechsel automatisch aktualisieren")
+        self.chk_ide_sync.set_active(bool(self.cfg.get("ide", {}).get("auto_sync", True)))
         grid.attach(self.chk_strata, 0, len(fields) + 1, 2, 1)
+        grid.attach(self.chk_ide_sync, 0, len(fields) + 2, 2, 1)
         return grid
 
     def _build_setup_tab(self):
@@ -282,6 +289,7 @@ if __name__ == "__main__":
             self.cfg[sec][sub] = int(val) if key in int_keys and val.isdigit() else val
         self.cfg["hardware"]["numa_enabled"] = self.chk_numa.get_active()
         self.cfg["hardware"]["strata_enabled"] = self.chk_strata.get_active()
+        self.cfg.setdefault("ide", {})["auto_sync"] = self.chk_ide_sync.get_active()
         save_config(self.cfg)
         if self.on_saved:
             self.on_saved()

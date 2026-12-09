@@ -1,6 +1,11 @@
 #!/usr/bin/env python3
 import os, re, json, time, shutil, sqlite3, subprocess
 from ai_config import load_config
+import pwd
+def _user_home():
+    su = os.environ.get("SUDO_USER")
+    return pwd.getpwnam(su).pw_dir if su else _user_home()
+
 
 def _backup(path):
     if os.path.exists(path):
@@ -31,14 +36,14 @@ def sync_cline(cfg):
     handoff_at = max(12000, ctx_limit - 5000)
 
     # 1. Global Cline Context-Handoff Rule
-    rules_dir = os.path.expanduser("~/Documents/Cline/Rules")
+    rules_dir = os.path.join(_user_home(), "Documents/Cline/Rules")
     os.makedirs(rules_dir, exist_ok=True)
     rule_path = os.path.join(rules_dir, "context-handoff.md")
     with open(rule_path, "w", encoding="utf-8") as f:
         f.write(f"# Context Window Safety Handoff\n\nWhen conversation context reaches ~{handoff_at:,} tokens (limit: {ctx_limit:,}), summarize progress and use `new_task` to continue cleanly without context overflow.\n")
 
     # 2. Cline state.vscdb (if VS Code is installed)
-    vscdb = os.path.expanduser("~/.config/Code/User/globalStorage/state.vscdb")
+    vscdb = os.path.join(_user_home(), ".config/Code/User/globalStorage/state.vscdb")
     if os.path.exists(vscdb):
         _backup(vscdb)
         con = sqlite3.connect(vscdb)
@@ -58,7 +63,7 @@ def sync_cline(cfg):
 def sync_continue(cfg):
     port = cfg["ports"]["router"]
     base_url = f"http://127.0.0.1:{port}/v1"
-    cdir = os.path.expanduser("~/.continue")
+    cdir = os.path.join(_user_home(), ".continue")
     os.makedirs(cdir, exist_ok=True)
     yaml_path = os.path.join(cdir, "config.yaml")
     _backup(yaml_path)

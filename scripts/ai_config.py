@@ -26,6 +26,7 @@ DEFAULT_CONFIG = {
         "flash_attn": True,
         "strata_enabled": True,
     },
+    "ide": {"auto_sync": True},
     "logging": {
         "enabled": False,
         "log_dir": os.path.expanduser("~/ai-logs"),

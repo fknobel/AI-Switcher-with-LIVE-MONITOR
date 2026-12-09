@@ -3,6 +3,7 @@ import sys, os, glob, subprocess
 
 sys.path.insert(0, "/mnt/programme/Local_Ai/Basic_Config")
 from ai_config import load_config
+from ai_ide_sync import sync_all_ides
 
 cfg = load_config()
 mode = sys.argv[1] if len(sys.argv) > 1 else ""
@@ -33,6 +34,8 @@ if prof.get("engine") == "strata":
     subprocess.run(["sudo", "systemctl", "start", svc_strata], check=True)
     subprocess.run(["sleep", "5"])
     subprocess.run(["systemctl", "is-active", svc_strata])
+    if cfg.get("ide", {}).get("auto_sync", True):
+        print("[IDE] " + sync_all_ides().replace("\n", " | "))
     sys.exit(0)
 
 pat = prof.get("pattern", "")
@@ -66,3 +69,6 @@ subprocess.run(["sudo", "tee", f"/etc/systemd/system/{svc_llama}.service"], inpu
 subprocess.run(["sudo", "systemctl", "daemon-reload"], check=True)
 subprocess.run(["sudo", "systemctl", "start", svc_llama], check=True)
 print(f"[OK] Aktiviert: {prof['desc']} (Port {cfg['ports']['llamacpp']})")
+
+if cfg.get("ide", {}).get("auto_sync", True):
+    print("[IDE] " + sync_all_ides().replace("\n", " | "))
