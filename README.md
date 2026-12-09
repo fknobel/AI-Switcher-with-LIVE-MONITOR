@@ -4,6 +4,15 @@ A lightweight, zero-overhead **Local AI Model Switcher, Smart Reverse-Proxy Rout
 
 Designed and battle-tested on an **HP Z840 Dual-Xeon Workstation** with **256 GB ECC RAM** and an **NVIDIA RTX 3090 (24 GB VRAM)** for seamless agentic coding workflows (VS Code / Cline / Continue) at **210–350+ tokens/sec** — while remaining fully configurable for any single- or multi-socket Linux GPU workstation.
 
+## Visual Preview
+
+| System Tray Menu (`ai-tray.py`) | Dark-Card Control Center (`ai_settings_gui.py`) |
+| :---: | :---: |
+| ![System Tray Menu](docs/images/tray_menu.png) | ![Control Center](docs/images/control_center.png) |
+
+### Real-Time Terminal Monitor (`ai-monitor.py`)
+![Terminal Live Monitor](docs/images/terminal_monitor.png)
+
 ## Key Features
 
 * **Modern GTK3 Control Center (`ai_config.py` & `ai_settings_gui.py`):** Sleek dark-card GTK3 interface (`HeaderBar` + `StackSwitcher`) launched directly from the tray (**⚙ Einstellungen & Setup...**) to manage model profiles, GGUF file paths, custom taskbar badges, ports, CPU threads, NUMA binding, IDE auto-sync, and logging settings in `~/.config/ai-switcher/config.json`.
@@ -50,3 +59,7 @@ ai-switch off                      # Stop all AI services & free 24 GB VRAM
 python3 scripts/ai-monitor.py      # Launch terminal live monitor
 python3 scripts/ai_settings_gui.py # Open modern GTK3 Control Center
 ```
+
+## License
+
+Released under the [MIT License](LICENSE).
