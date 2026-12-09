@@ -1,0 +1,13 @@
+[Unit]
+Description=HP Z840 Local AI Smart Router (Port 8085 -> Strata 8081 / llama.cpp 8080)
+After=network.target
+
+[Service]
+Type=simple
+User=florian-knobel
+ExecStart=/usr/bin/python3 /mnt/programme/Local_Ai/Basic_Config/ai-router.py
+Restart=always
+RestartSec=2
+
+[Install]
+WantedBy=multi-user.target
