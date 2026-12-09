@@ -1,17 +1,17 @@
 # AI-Switcher with LIVE-MONITOR
 
-A lightweight, zero-overhead **Local AI Model Switcher, Smart Reverse-Proxy Router, System-Tray Applet, GTK3 Settings UI, VS Code Auto-Configurator, and Real-Time Terminal Monitor** built for Linux workstations running **llama.cpp** and **Strata Engine** side by side.
+A lightweight, zero-overhead **Local AI Model Switcher, Smart Reverse-Proxy Router, System-Tray Applet, Modern GTK3 Control Center, VS Code Auto-Configurator, and Real-Time Terminal Monitor** built for Linux workstations running **llama.cpp** and **Strata Engine** side by side.
 
 Designed and battle-tested on an **HP Z840 Dual-Xeon Workstation** with **256 GB ECC RAM** and an **NVIDIA RTX 3090 (24 GB VRAM)** for seamless agentic coding workflows (VS Code / Cline / Continue) at **210–350+ tokens/sec** — while remaining fully configurable for any single- or multi-socket Linux GPU workstation.
 
 ## Key Features
 
-* **Automatic VS Code IDE Sync (`ai_ide_sync.py`):** Automatically configures **Cline** (`state.vscdb` endpoint, active model ID, context window safety limit, and global `context-handoff.md` rule) and **Continue** (`~/.continue/config.yaml` with all configured profiles) on every profile switch or via 1-click in the settings GUI (with timestamped backups).
-* **Centralized Configuration & GTK3 Settings GUI (`ai_config.py` & `ai_settings_gui.py`):** Manage all model profiles, GGUF file paths, custom taskbar badges, ports, CPU thread counts, NUMA binding, IDE auto-sync toggle, and logging paths through `~/.config/ai-switcher/config.json` or directly via **⚙ Einstellungen & Setup...** in the tray.
-* **1-Click Installer (`install.sh`):** Automated setup script for new systems that installs dependencies, configures passwordless `sudo` for `ai-switch`, registers desktop autostart, and launches the visual configuration wizard.
+* **Modern GTK3 Control Center (`ai_config.py` & `ai_settings_gui.py`):** Sleek dark-card GTK3 interface (`HeaderBar` + `StackSwitcher`) launched directly from the tray (**⚙ Einstellungen & Setup...**) to manage model profiles, GGUF file paths, custom taskbar badges, ports, CPU threads, NUMA binding, IDE auto-sync, and logging settings in `~/.config/ai-switcher/config.json`.
+* **Automatic VS Code IDE Sync (`ai_ide_sync.py`):** Automatically configures **Cline** (`state.vscdb` endpoint, active model ID, context window safety limit, and global `context-handoff.md` rule) and **Continue** (`~/.continue/config.yaml` with all configured profiles) on every profile switch or via 1-click in the Setup tab (with timestamped backups).
+* **1-Click Installer (`install.sh`):** Automated setup script for new systems that installs dependencies, configures passwordless `sudo` for `ai-switch`, registers desktop autostart, and launches the visual Control Center.
 * **Dynamic Profile Switching (`ai-switch`):** Switch between quantized LLMs (`Qwen4-35B-A3B`, `Gemma 4`, `DeepSeek-R1`, `Devstral`, `gpt-oss-120B`, or any custom GGUF added via the GUI) or unload all models (`off`) to free 100% of your VRAM.
 * **Unified OpenAI-Compatible Endpoint & Auto-Rotating Session Logger (`ai-router.py` / `ai-router.service`):** Exposes `http://localhost:8085` and routes requests to **Strata (`:8081`)** or **llama.cpp (`:8080`)** with a 600s timeout. Features toggleable JSONL session logging with **4 MB auto-rotation**, timestamp + engine + model filenames (`ai_log_<YYYY-MM-DD_HH-MM-SS>_<engine>_<model>.jsonl`), and a central **`ai_logs_index.json`** with per-file **Min / Avg / Max** `TG`/`PP` speeds and token counts.
-* **Desktop System-Tray Integration (`ai-tray.py`):** GTK3 / Ayatana AppIndicator applet with dynamic SVG badges, live & session **Min / Ø / Max** `TG` & `PP` (`Tok/s`), `In`/`Out` token totals, live menu reload, and integrated settings UI.
+* **Desktop System-Tray Integration (`ai-tray.py`):** GTK3 / Ayatana AppIndicator applet with dynamic SVG badges, live & session **Min / Ø / Max** `TG` & `PP` (`Tok/s`), `In`/`Out` token totals, live menu reload, and integrated Control Center launcher.
 * **Real-Time Terminal Monitor (`ai-monitor.py`):** Live CLI dashboard tracking GPU utilization, VRAM, temperature, **Min / Ø / Max** Prefill (`PP`) and Generation (`TG`), token totals (`In` new/reused & `Out`), and KV-cache hit rates across both backends.
 
 ## Reference Benchmarks (RTX 3090 24 GB @ 330W / 1800 MHz / P0 Mem)
@@ -48,5 +48,5 @@ ai-switch qwen4                    # Activate llama.cpp Qwen4 35B XS & sync VS C
 ai-switch gemma4                   # Activate Gemma 4 26B-A4B & sync VS Code (Port 8080)
 ai-switch off                      # Stop all AI services & free 24 GB VRAM
 python3 scripts/ai-monitor.py      # Launch terminal live monitor
-python3 scripts/ai_settings_gui.py # Open GTK3 settings, model manager & IDE sync UI
+python3 scripts/ai_settings_gui.py # Open modern GTK3 Control Center
 ```
