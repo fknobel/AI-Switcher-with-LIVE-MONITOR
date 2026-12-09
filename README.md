@@ -1,12 +1,13 @@
 # AI-Switcher with LIVE-MONITOR
 
-A lightweight, zero-overhead **Local AI Model Switcher, Smart Reverse-Proxy Router, System-Tray Applet, GTK3 Settings UI, and Real-Time Terminal Monitor** built for Linux workstations running **llama.cpp** and **Strata Engine** side by side.
+A lightweight, zero-overhead **Local AI Model Switcher, Smart Reverse-Proxy Router, System-Tray Applet, GTK3 Settings UI, VS Code Auto-Configurator, and Real-Time Terminal Monitor** built for Linux workstations running **llama.cpp** and **Strata Engine** side by side.
 
 Designed and battle-tested on an **HP Z840 Dual-Xeon Workstation** with **256 GB ECC RAM** and an **NVIDIA RTX 3090 (24 GB VRAM)** for seamless agentic coding workflows (VS Code / Cline / Continue) at **210–350+ tokens/sec** — while remaining fully configurable for any single- or multi-socket Linux GPU workstation.
 
 ## Key Features
 
-* **Centralized Configuration & GTK3 Settings GUI (`ai_config.py` & `ai_settings_gui.py`):** Manage all model profiles, GGUF file paths, custom taskbar badges, ports, CPU thread counts, NUMA binding, and logging paths through `~/.config/ai-switcher/config.json` or directly via the built-in **⚙ Einstellungen & Setup...** window in the tray.
+* **Automatic VS Code IDE Sync (`ai_ide_sync.py`):** Automatically configures **Cline** (`state.vscdb` endpoint, active model ID, context window safety limit, and global `context-handoff.md` rule) and **Continue** (`~/.continue/config.yaml` with all configured profiles) on every profile switch or via 1-click in the settings GUI (with timestamped backups).
+* **Centralized Configuration & GTK3 Settings GUI (`ai_config.py` & `ai_settings_gui.py`):** Manage all model profiles, GGUF file paths, custom taskbar badges, ports, CPU thread counts, NUMA binding, IDE auto-sync toggle, and logging paths through `~/.config/ai-switcher/config.json` or directly via **⚙ Einstellungen & Setup...** in the tray.
 * **1-Click Installer (`install.sh`):** Automated setup script for new systems that installs dependencies, configures passwordless `sudo` for `ai-switch`, registers desktop autostart, and launches the visual configuration wizard.
 * **Dynamic Profile Switching (`ai-switch`):** Switch between quantized LLMs (`Qwen4-35B-A3B`, `Gemma 4`, `DeepSeek-R1`, `Devstral`, `gpt-oss-120B`, or any custom GGUF added via the GUI) or unload all models (`off`) to free 100% of your VRAM.
 * **Unified OpenAI-Compatible Endpoint & Auto-Rotating Session Logger (`ai-router.py` / `ai-router.service`):** Exposes `http://localhost:8085` and routes requests to **Strata (`:8081`)** or **llama.cpp (`:8080`)** with a 600s timeout. Features toggleable JSONL session logging with **4 MB auto-rotation**, timestamp + engine + model filenames (`ai_log_<YYYY-MM-DD_HH-MM-SS>_<engine>_<model>.jsonl`), and a central **`ai_logs_index.json`** with per-file **Min / Avg / Max** `TG`/`PP` speeds and token counts.
@@ -42,10 +43,10 @@ nohup python3 scripts/ai-tray.py >/dev/null 2>&1 &
 ## Usage
 
 ```bash
-ai-switch qwen4-strata          # Activate Strata Qwen4 35B XL (Port 8081)
-ai-switch qwen4                 # Activate llama.cpp Qwen4 35B XS (Port 8080)
-ai-switch gemma4                # Activate Gemma 4 26B-A4B (Port 8080)
-ai-switch off                   # Stop all AI services & free 24 GB VRAM
-python3 scripts/ai-monitor.py   # Launch terminal live monitor
-python3 scripts/ai_settings_gui.py # Open GTK3 settings & model manager
+ai-switch qwen4-strata             # Activate Strata Qwen4 35B XL & sync VS Code (Port 8081)
+ai-switch qwen4                    # Activate llama.cpp Qwen4 35B XS & sync VS Code (Port 8080)
+ai-switch gemma4                   # Activate Gemma 4 26B-A4B & sync VS Code (Port 8080)
+ai-switch off                      # Stop all AI services & free 24 GB VRAM
+python3 scripts/ai-monitor.py      # Launch terminal live monitor
+python3 scripts/ai_settings_gui.py # Open GTK3 settings, model manager & IDE sync UI
 ```
