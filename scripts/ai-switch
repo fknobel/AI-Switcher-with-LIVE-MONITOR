@@ -1,110 +1,68 @@
-#!/bin/bash
-set -e
+#!/usr/bin/env python3
+import sys, os, glob, subprocess
 
-MODE="$1"
-MODEL_DIR="/mnt/programme/Local_Ai/models"
-LLAMA_BIN="/mnt/programme/Local_Ai/llama.cpp/build/bin/llama-server"
-SERVICE_FILE="/etc/systemd/system/qwen4.service"
+sys.path.insert(0, "/mnt/programme/Local_Ai/Basic_Config")
+from ai_config import load_config
 
-if [ -z "$MODE" ]; then
-    echo "Verwendung: ai-switch <profil>"
-    echo "  qwen4-strata  -> Strata Qwen4-35B-A3B UD-Q4_K_XL (214 Tok/s, Port 8081)"
-    echo "  qwen4         -> llama.cpp Qwen4-35B-A3B UD-IQ4_XS (145 Tok/s, 128k, Port 8080)"
-    echo "  gemma4        -> llama.cpp Gemma 4 26B-A4B (141 Tok/s, Reasoning, Port 8080)"
-    echo "  gemma4-31b    -> llama.cpp Gemma 4 31B Dense (UD-Q4_K_XL, Port 8080)"
-    echo "  deepseek-r1   -> llama.cpp DeepSeek-R1-Distill-Qwen-32B (Q4_K_M, Port 8080)"
-    echo "  devstral      -> llama.cpp Devstral Small 2 24B (Agentic Coding, Port 8080)"
-    echo "  gpt120b       -> llama.cpp gpt-oss-120B (117B Workstation MoE, Port 8080)"
-    echo "  off           -> Alle KI-Server stoppen (24 GB VRAM frei für Gaming)"
-    exit 0
-fi
+cfg = load_config()
+mode = sys.argv[1] if len(sys.argv) > 1 else ""
+profiles = {p["id"]: p for p in cfg.get("profiles", [])}
+svc_llama = cfg["services"]["llamacpp"]
+svc_strata = cfg["services"]["strata"]
 
-sudo systemctl stop qwen4 qwen4-strata 2>/dev/null || true
+if not mode:
+    print("Verwendung: ai-switch <profil>\n  off -> Alle KI-Server stoppen")
+    for p in cfg.get("profiles", []):
+        print(f"  {p['id']:14s} -> {p['desc']}")
+    sys.exit(0)
 
-if [ "$MODE" = "off" ]; then
-    echo "[OK] Alle KI-Dienste gestoppt – volle 24 GB VRAM sind frei!"
-    nvidia-smi --query-gpu=name,memory.used,memory.total --format=csv
-    exit 0
-fi
+subprocess.run(["sudo", "systemctl", "stop", svc_llama, svc_strata], stderr=subprocess.DEVNULL)
 
-if [ "$MODE" = "qwen4-strata" ]; then
-    echo "Starte Strata (Qwen4-35B-A3B UD-Q4_K_XL, 214+ Tok/s auf Port 8081)..."
-    sudo systemctl start qwen4-strata
-    sleep 5
-    systemctl is-active qwen4-strata
-    exit 0
-fi
+if mode == "off":
+    print("[OK] Alle KI-Dienste gestoppt – volle VRAM-Kapazität ist frei!")
+    subprocess.run(["nvidia-smi", "--query-gpu=name,memory.used,memory.total", "--format=csv"])
+    sys.exit(0)
 
-case "$MODE" in
-    qwen4)
-        MODEL=$(ls "$MODEL_DIR"/*Qwen4-35B-A3B-UD-IQ4_XS*-00001-of-*.gguf 2>/dev/null | head -n 1)
-        EXTRA_FLAGS="-c 131072 --spec-type draft-mtp --spec-draft-ngl 99 --spec-draft-n-max 2 --temp 1.0 --top-p 0.95 --top-k 20 --min-p 0.0"
-        DESC="Qwen4-35B-A3B UD-IQ4_XS (145 Tok/s)"
-        ;;
-    gemma4)
-        MODEL=$(ls "$MODEL_DIR"/*gemma-4-26B*.gguf 2>/dev/null | head -n 1)
-        EXTRA_FLAGS="-c 131072 --temp 0.7 --top-p 0.95"
-        DESC="Gemma 4 26B-A4B (141 Tok/s Reasoning)"
-        ;;
-    devstral)
-        MODEL=$(ls "$MODEL_DIR"/*Devstral*.gguf 2>/dev/null | head -n 1)
-        EXTRA_FLAGS="-c 131072 --temp 0.15"
-        DESC="Devstral Small 2 24B (Agentic Coding)"
-        ;;
-    gemma4-31b)
-        MODEL=$(ls "$MODEL_DIR"/*gemma-4-31B*.gguf 2>/dev/null | head -n 1)
-        EXTRA_FLAGS="-c 65536 --temp 0.7 --top-p 0.95"
-        DESC="Gemma 4 31B Dense (UD-Q4_K_XL)"
-        ;;
-    deepseek-r1)
-        MODEL=$(ls "$MODEL_DIR"/*DeepSeek-R1*32B*.gguf 2>/dev/null | head -n 1)
-        EXTRA_FLAGS="-c 16384 --temp 0.6 --top-p 0.95"
-        DESC="DeepSeek-R1-Distill-Qwen-32B (Q4_K_M)"
-        ;;
-    gpt120b)
-        MODEL=$(ls "$MODEL_DIR"/*gpt-oss-120b*-00001-of-*.gguf "$MODEL_DIR"/*gpt-oss-120b*.gguf 2>/dev/null | head -n 1)
-        EXTRA_FLAGS="-c 65536 --n-cpu-moe 24 --temp 0.7"
-        DESC="gpt-oss-120B (117B Workstation MoE)"
-        ;;
-    *)
-        echo "Unbekanntes Profil: $MODE"
-        exit 1
-        ;;
-esac
+prof = profiles.get(mode)
+if not prof:
+    print(f"Unbekanntes Profil: {mode}")
+    sys.exit(1)
 
-sudo tee "$SERVICE_FILE" >/dev/null << SERVICE
-[Unit]
-Description=HP Z840 Local AI Server - $DESC
+if prof.get("engine") == "strata":
+    print(f"Starte {prof['desc']}...")
+    subprocess.run(["sudo", "systemctl", "start", svc_strata], check=True)
+    subprocess.run(["sleep", "5"])
+    subprocess.run(["systemctl", "is-active", svc_strata])
+    sys.exit(0)
+
+pat = prof.get("pattern", "")
+matches = sorted(glob.glob(pat if os.path.isabs(pat) else os.path.join(cfg["paths"]["model_dir"], pat)))
+if not matches:
+    print(f"Modell nicht gefunden für Muster: {pat}")
+    sys.exit(1)
+
+hw = cfg["hardware"]
+numa = f"/usr/bin/numactl --cpunodebind={hw['numa_node']} --membind={hw['numa_node']} " if hw.get("numa_enabled") else ""
+fa = "-fa on " if hw.get("flash_attn", True) else ""
+user = os.environ.get("SUDO_USER") or os.environ.get("USER") or "florian-knobel"
+
+unit = f"""[Unit]
+Description=Local AI Server - {prof['desc']}
 After=network.target local-fs.target
-Conflicts=qwen4-strata.service
+Conflicts={svc_strata}.service
 
 [Service]
 Type=simple
-User=$USER
+User={user}
 Environment="GGML_CUDA_ENABLE_UNIFIED_MEMORY=0"
-ExecStart=/usr/bin/numactl --cpunodebind=1 --membind=1 $LLAMA_BIN \\
-  -m $MODEL \\
-  --host 127.0.0.1 --port 8080 \\
-  --jinja \\
-  -np 1 \\
-  -ngl 99 \\
-  --load-mode none \\
-  --lazy-mode off \\
-  -fa on \\
-  --cache-type-k q8_0 \\
-  --cache-type-v q8_0 \\
-  --cache-ram 16384 \
-  --cache-reuse 256 \\
-  -t 22 \\
-  --slot-save-path /mnt/programme/Local_Ai/cache \\
-  $EXTRA_FLAGS
+ExecStart={numa}{cfg['paths']['llama_bin']} -m {matches[0]} --host 127.0.0.1 --port {cfg['ports']['llamacpp']} --jinja -np 1 -ngl 99 --load-mode none --lazy-mode off {fa}--cache-type-k {hw['kv_type']} --cache-type-v {hw['kv_type']} --cache-ram {hw['cache_ram_mb']} --cache-reuse 256 -t {hw['threads']} --slot-save-path {cfg['paths']['cache_dir']} {prof.get('flags', '')}
 Restart=on-failure
 RestartSec=5
 
 [Install]
 WantedBy=multi-user.target
-SERVICE
-
-sudo systemctl daemon-reload
-sudo systemctl start qwen4
-echo "[OK] Aktiviert: $DESC (Port 8080, NUMA Node 1)"
+"""
+subprocess.run(["sudo", "tee", f"/etc/systemd/system/{svc_llama}.service"], input=unit, text=True, stdout=subprocess.DEVNULL, check=True)
+subprocess.run(["sudo", "systemctl", "daemon-reload"], check=True)
+subprocess.run(["sudo", "systemctl", "start", svc_llama], check=True)
+print(f"[OK] Aktiviert: {prof['desc']} (Port {cfg['ports']['llamacpp']})")

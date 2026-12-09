@@ -1,5 +1,5 @@
 [Unit]
-Description=HP Z840 Local AI Server - Qwen4-35B-A3B UD-IQ4_XS (145 Tok/s)
+Description=Local AI Server - Qwen4-35B-A3B UD-IQ4_XS (145 Tok/s)
 After=network.target local-fs.target
 Conflicts=qwen4-strata.service
 

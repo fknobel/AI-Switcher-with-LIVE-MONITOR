@@ -76,7 +76,7 @@ try:
             text=True
         ).strip()
         gpu_util = int(gpu.split(",")[0].replace("%", "").strip())
-        print(f"=== HP Z840 AI LIVE-MONITOR v0.3 ({time.strftime('%H:%M:%S')}) ===")
+        print(f"=== AI LIVE-MONITOR v0.3 ({time.strftime('%H:%M:%S')}) ===")
         print(f"RTX 3090: {gpu}\n")
 
         if is_port_open(8081):
