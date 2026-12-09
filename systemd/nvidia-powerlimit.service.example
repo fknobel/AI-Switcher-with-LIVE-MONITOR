@@ -1,0 +1,14 @@
+[Unit]
+Description=Set NVIDIA Persistence Mode and 400W Power Limit
+After=multi-user.target
+
+[Service]
+Type=oneshot
+ExecStart=/usr/bin/nvidia-smi -pm 1
+ExecStart=/usr/bin/nvidia-smi -pl 400
+ExecStart=/usr/bin/nvidia-smi -lmc 405,9751
+ExecStart=/usr/bin/nvidia-smi -lmc 405,9751
+RemainAfterExit=yes
+
+[Install]
+WantedBy=multi-user.target

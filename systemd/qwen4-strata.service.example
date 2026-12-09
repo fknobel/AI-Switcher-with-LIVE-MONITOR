@@ -1,0 +1,15 @@
+[Unit]
+Description=Strata Qwen4-35B-A3B UD-Q4_K_XL Server (214 Tok/s, 128k Context, NUMA Node 1)
+After=network.target local-fs.target
+Conflicts=qwen4.service
+
+[Service]
+Type=simple
+User=florian-knobel
+WorkingDirectory=/mnt/programme/Local_Ai/strata/repo/terminal
+ExecStart=/usr/bin/numactl --cpunodebind=1 --membind=1 /mnt/programme/Local_Ai/strata/repo/terminal/run-qwen4-35b-a3b-ud-q4_k_xl.sh
+Restart=on-failure
+RestartSec=5
+
+[Install]
+WantedBy=multi-user.target

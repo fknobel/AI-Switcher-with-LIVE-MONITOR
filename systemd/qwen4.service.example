@@ -1,0 +1,29 @@
+[Unit]
+Description=HP Z840 Local AI Server - Qwen4-35B-A3B UD-IQ4_XS (145 Tok/s)
+After=network.target local-fs.target
+Conflicts=qwen4-strata.service
+
+[Service]
+Type=simple
+User=florian-knobel
+Environment="GGML_CUDA_ENABLE_UNIFIED_MEMORY=0"
+ExecStart=/usr/bin/numactl --cpunodebind=1 --membind=1 /mnt/programme/Local_Ai/llama.cpp/build/bin/llama-server \
+  -m /mnt/programme/Local_Ai/models/Qwen4-35B-A3B-UD-IQ4_XS-00001-of-00002.gguf \
+  --host 127.0.0.1 --port 8080 \
+  --jinja \
+  -np 1 \
+  -ngl 99 \
+  --load-mode none \
+  --lazy-mode off \
+  -fa on \
+  --cache-type-k q8_0 \
+  --cache-type-v q8_0 \
+  --cache-ram 16384 \
+  -t 22 \
+  --slot-save-path /mnt/programme/Local_Ai/cache \
+  -c 98304 --spec-type draft-mtp --spec-draft-ngl 99 --spec-draft-n-max 2 --temp 1.0 --top-p 0.95 --top-k 20 --min-p 0.0
+Restart=on-failure
+RestartSec=5
+
+[Install]
+WantedBy=multi-user.target
