@@ -4,7 +4,10 @@ gi.require_version("Gtk", "3.0")
 gi.require_version("AyatanaAppIndicator3", "0.1")
 from gi.repository import Gtk, GLib, AyatanaAppIndicator3
 from ai_config import load_config, save_config
-from ai_settings_gui import open_settings_dialog
+import importlib, ai_settings_gui
+def open_settings_dialog(on_saved=None):
+    importlib.reload(ai_settings_gui)
+    ai_settings_gui.open_settings_dialog(on_saved=on_saved)
 
 RE_STRATA = re.compile(r'prompt (\d+) tokens = (\d+) reused \+ (\d+) read in (\d+) ms \((\d+(?:\.\d+)?) tok/s\),\s*(\d+) generated in (\d+) ms \((\d+(?:\.\d+)?) tok/s\)')
 
