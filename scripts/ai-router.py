@@ -15,7 +15,9 @@ def resolve_profile(cfg, model_name):
     if not model_name: return None
     q = model_name.strip().lower()
     for p in cfg.get("profiles", []):
-        if q in (p["id"].lower(), p["label"].lower(), p["desc"].lower()): return p
+        aliases = [str(a).strip().lower() for a in p.get("aliases", [])]
+        if q in (p["id"].lower(), p["label"].lower(), p["desc"].lower(), *aliases):
+            return p
     return None
 
 def get_active_profile_id(cfg):
@@ -176,8 +178,25 @@ class RouterHandler(http.server.BaseHTTPRequestHandler):
         req = urllib.request.Request(f"http://localhost:{target_port}{self.path}", data=body, headers=headers, method=method)
         do_log = (method == "POST" and cfg["logging"].get("enabled") and cfg["logging"].get("log_dir"))
         t0, collected = time.perf_counter(), bytearray()
+        def _send(port_num):
+            r = urllib.request.Request(f"http://localhost:{port_num}{self.path}", data=body, headers=headers, method=method)
+            return urllib.request.urlopen(r, timeout=600)
         try:
-            with urllib.request.urlopen(req, timeout=600) as resp:
+            try:
+                resp_ctx = _send(target_port)
+            except urllib.error.HTTPError as he:
+                err_txt = he.read().decode("utf-8", errors="ignore")
+                fb = cfg.get("automation", {}).get("fallback_profile", "")
+                if method == "POST" and fb and any(k in err_txt.lower() for k in ("context", "exceed", "too long", "max_tokens")):
+                    ok_fb, _ = self.ensure_requested_model(cfg, json.dumps({"model": fb}).encode())
+                    if ok_fb:
+                        target_port = p_strata if (fb == "qwen4-strata" and self.is_up(p_strata)) else p_llama
+                        resp_ctx = _send(target_port)
+                    else:
+                        raise
+                else:
+                    raise
+            with resp_ctx as resp:
                 self.send_response(resp.status)
                 for k, v in resp.getheaders():
                     if k.lower() not in ("transfer-encoding", "connection"): self.send_header(k, v)

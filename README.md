@@ -1,4 +1,4 @@
-# AI-Switcher with LIVE-MONITOR (`v1.0`)
+# AI-Switcher with LIVE-MONITOR (`v1.1`)
 
 A lightweight, zero-overhead **Local AI Model Switcher, Smart Auto-Switching Reverse-Proxy Router, System-Tray Applet, Modern GTK3 Control Center, VS Code Auto-Configurator, and Real-Time Terminal Monitor** built and tested on **Ubuntu 26.04 LTS** for Linux workstations running **llama.cpp** and **Strata Engine** side by side.
 

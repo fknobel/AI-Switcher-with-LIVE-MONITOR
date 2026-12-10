@@ -84,5 +84,21 @@ class TestReleaseSuite(unittest.TestCase):
         with mock.patch.dict(os.environ, {"SUDO_USER": ""}):
             self.assertEqual(m._user_home(), os.path.expanduser("~"))
 
+    def test_08_model_aliases_resolution(self):
+        cfg = ai_config.load_config()
+        self.assertEqual(ai_router.resolve_profile(cfg, "gpt-4o")["id"], "gemma4")
+        self.assertEqual(ai_router.resolve_profile(cfg, "claude-3-7-sonnet")["id"], "qwen4-strata")
+        self.assertEqual(ai_router.resolve_profile(cfg, "o3-mini")["id"], "deepseek-r1")
+        self.assertIsNone(ai_router.resolve_profile(cfg, "Qwen4-35B-A3B-Custom-Unknown"))
+
+    def test_09_context_overflow_fallback(self):
+        cfg = ai_config.load_config()
+        self.assertEqual(cfg["automation"].get("fallback_profile"), "qwen4-strata")
+        logs_mod = load_mod("ai_logs_view", os.path.join(BASE_DIR, "ai_logs_view.py"))
+        sample = 'data: {"choices":[{"delta":{"content":"Hello"}}]}\ndata: {"choices":[{"delta":{"tool_calls":[{"function":{"name":"read_file","arguments":"{}"}}]}}]}\n'
+        reply, tools = logs_mod._extract_reply(sample)
+        self.assertEqual(reply, "Hello")
+        self.assertEqual(tools, ["read_file{}"])
+
 if __name__ == "__main__":
     unittest.main(verbosity=2)
