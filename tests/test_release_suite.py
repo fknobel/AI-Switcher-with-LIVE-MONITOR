@@ -79,5 +79,10 @@ class TestReleaseSuite(unittest.TestCase):
             rec = next(iter(idx["files"].values()))
             self.assertEqual(rec["tg_tok_s"]["avg"], 150.0)
 
+    def test_07_ide_sync_user_home(self):
+        m = load_mod("ai_ide_sync", os.path.join(BASE_DIR, "ai_ide_sync.py"))
+        with mock.patch.dict(os.environ, {"SUDO_USER": ""}):
+            self.assertEqual(m._user_home(), os.path.expanduser("~"))
+
 if __name__ == "__main__":
     unittest.main(verbosity=2)

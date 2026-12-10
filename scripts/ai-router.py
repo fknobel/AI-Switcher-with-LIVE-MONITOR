@@ -16,8 +16,6 @@ def resolve_profile(cfg, model_name):
     q = model_name.strip().lower()
     for p in cfg.get("profiles", []):
         if q in (p["id"].lower(), p["label"].lower(), p["desc"].lower()): return p
-    for p in cfg.get("profiles", []):
-        if p["id"].lower() in q: return p
     return None
 
 def get_active_profile_id(cfg):

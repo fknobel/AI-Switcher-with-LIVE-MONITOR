@@ -4,7 +4,7 @@ from ai_config import load_config
 import pwd
 def _user_home():
     su = os.environ.get("SUDO_USER")
-    return pwd.getpwnam(su).pw_dir if su else _user_home()
+    return pwd.getpwnam(su).pw_dir if su else os.path.expanduser("~")
 
 
 def _backup(path):
