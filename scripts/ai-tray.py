@@ -76,6 +76,18 @@ class AITrayApp:
             it.set_sensitive(False); m.append(it)
         m.append(Gtk.SeparatorMenuItem())
 
+        preset_sub = Gtk.Menu()
+        for plabel, pkey in (("💻 Coding Mode (Fast LLM + Embeddings)", "coding"),
+                            ("🔬 Deep Research Mode (Dense/Thinking + Embeddings)", "research"),
+                            ("🎮 Gaming Mode (Evict VRAM + Max Boost)", "gaming")):
+            pi = Gtk.MenuItem(label=plabel)
+            pi.connect("activate", self.on_workflow_preset, pkey)
+            preset_sub.append(pi)
+        it_presets = Gtk.MenuItem(label="⚡ Workflow Presets")
+        it_presets.set_submenu(preset_sub)
+        m.append(it_presets)
+        m.append(Gtk.SeparatorMenuItem())
+
         for p in self.cfg.get("profiles", []):
             if p.get("engine") == "strata" and not self.cfg["hardware"].get("strata_enabled", True):
                 continue
@@ -106,6 +118,30 @@ class AITrayApp:
         m.append(it_quit)
         m.show_all()
         self.ind.set_menu(m)
+
+    def on_workflow_preset(self, _w, preset_name):
+        """Execute combined GPU-power, model, preload, and embedding workflow presets."""
+        if self.switching: return
+        self.switching = True
+        self.ind.set_icon_full(ensure_svg(self.cfg["paths"]["icons_dir"], "...", "#f59e0b"), "Preset")
+        def worker():
+            cfg = load_config()
+            auto = cfg.get("automation", {})
+            if preset_name == "coding":
+                subprocess.run(["sudo", "/usr/local/bin/ai-switch", auto.get("fast_profile", "qwen4-strata")])
+                subprocess.run(["sudo", "/usr/local/bin/ai-switch", "embed-on"], stderr=subprocess.DEVNULL)
+            elif preset_name == "research":
+                subprocess.run(["sudo", "/usr/local/bin/ai-switch", auto.get("deep_profile", "gemma4-31b")])
+                subprocess.run(["sudo", "/usr/local/bin/ai-switch", "embed-on"], stderr=subprocess.DEVNULL)
+            elif preset_name == "gaming":
+                subprocess.run(["sudo", "/usr/local/bin/ai-switch", "off"])
+                helper = cfg.get("paths", {}).get("gpu_helper", "/usr/local/bin/gpu-tray-helper")
+                if os.path.exists(helper):
+                    subprocess.run(["sudo", "-n", helper, "game"], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+            self.llama_samples.clear()
+            self.switching = False
+            GLib.idle_add(self.update_status)
+        threading.Thread(target=worker, daemon=True).start()
 
     def on_switch(self, _w, mode, badge):
         if self.switching: return

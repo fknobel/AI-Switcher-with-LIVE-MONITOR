@@ -1,8 +1,13 @@
 #!/usr/bin/env python3
+"""
+CLI log index viewer and payload inspector for AI-Switcher (v1.6).
+Displays aggregated token counts, token-weighted speeds, and estimated energy efficiency (Wh, Tok/Wh).
+"""
 import os, sys, json, glob
 from ai_config import load_config
 
 def _extract_reply(raw_resp):
+    """Reconstruct assistant text and tool calls from SSE streaming or standard JSON responses."""
     if not raw_resp: return "", []
     text_parts, tools = [], []
     for line in raw_resp.splitlines():
@@ -22,7 +27,16 @@ def _extract_reply(raw_resp):
             pass
     return "".join(text_parts).strip(), tools
 
+def estimate_energy_wh(rec, nominal_watts=330.0):
+    """Estimate energy consumption (Wh) and efficiency (Tok/Wh) from active generation/prefill time."""
+    active_sec = (float(rec.get("_tg_ms", 0.0)) + float(rec.get("_pp_ms", 0.0))) / 1000.0
+    wh = round((active_sec / 3600.0) * nominal_watts, 3)
+    out_tok = int(rec.get("tokens", {}).get("out_total", 0))
+    tok_per_wh = round(out_tok / wh, 1) if wh > 0 else 0.0
+    return wh, tok_per_wh
+
 def inspect_last(log_dir, offset=1):
+    """Print human-readable details of the most recent logged request/response."""
     files = sorted(glob.glob(os.path.join(log_dir, "ai_log_*.jsonl")), key=os.path.getmtime)
     if not files:
         print(f"No JSONL log chunks found in: {log_dir}"); return
@@ -58,12 +72,13 @@ def main():
         print(f"No index file found at: {idx_path}"); return
     with open(idx_path, encoding="utf-8") as f:
         data = json.load(f).get("files", {})
-    print(f"{'File':46s} | {'Req':>4s} | {'In Tok':>8s} | {'Out Tok':>8s} | {'TG Min/Avg/Max':>18s} | {'PP Avg':>7s}")
-    print("-" * 105)
+    print(f"{'File':42s} | {'Req':>4s} | {'In Tok':>8s} | {'Out Tok':>8s} | {'TG Min/Avg/Max':>16s} | {'Est. Wh':>7s} | {'Tok/Wh':>7s}")
+    print("-" * 110)
     for fn, r in data.items():
-        tg, pp, tk = r.get("tg_tok_s", {}), r.get("pp_tok_s", {}), r.get("tokens", {})
+        tg, tk = r.get("tg_tok_s", {}), r.get("tokens", {})
         tg_s = f"{tg.get('min') or 0:.0f}/{tg.get('avg') or 0:.1f}/{tg.get('max') or 0:.0f}"
-        print(f"{fn[:46]:46s} | {r.get('requests',0):4d} | {tk.get('in_total',0):8d} | {tk.get('out_total',0):8d} | {tg_s:>18s} | {pp.get('avg') or 0:7.0f}")
+        wh, twh = estimate_energy_wh(r)
+        print(f"{fn[:42]:42s} | {r.get('requests',0):4d} | {tk.get('in_total',0):8d} | {tk.get('out_total',0):8d} | {tg_s:>16s} | {wh:7.3f} | {twh:7.1f}")
 
 if __name__ == "__main__":
     main()

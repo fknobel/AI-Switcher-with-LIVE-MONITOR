@@ -245,5 +245,21 @@ class TestReleaseSuite(unittest.TestCase):
         finally:
             srv.shutdown(); srv.server_close()
 
+    def test_20_numa_locality_and_uma_status(self):
+        mon = load_mod("ai_monitor", os.path.join(BASE_DIR, "ai-monitor.py"))
+        cfg = ai_config.load_config()
+        with mock.patch.object(mon, "detect_hardware_topology", return_value={"is_multi_numa": False, "gpu_numa_node": 0}):
+            self.assertIn("UMA / Single-Socket", mon.get_numa_locality_status(cfg))
+        with mock.patch.object(mon, "detect_hardware_topology", return_value={"is_multi_numa": True, "gpu_numa_node": 1}):
+            res = mon.get_numa_locality_status(cfg)
+            self.assertIn("Node 1 Locality", res)
+
+    def test_21_energy_efficiency_calculation(self):
+        logs_mod = load_mod("ai_logs_view", os.path.join(BASE_DIR, "ai_logs_view.py"))
+        rec = {"_tg_ms": 10000.0, "_pp_ms": 2000.0, "tokens": {"out_total": 2000}}
+        wh, twh = logs_mod.estimate_energy_wh(rec, nominal_watts=300.0)
+        self.assertEqual(wh, 1.0)
+        self.assertEqual(twh, 2000.0)
+
 if __name__ == "__main__":
     unittest.main(verbosity=2)

@@ -1,6 +1,11 @@
 #!/usr/bin/env python3
+"""
+Real-time terminal dashboard for AI-Switcher (v1.6).
+Displays GPU metrics, live Tok/W efficiency, NUMA memory locality (or single-socket UMA),
+KV-cache occupancy, and active router/embedding states.
+"""
 import time, urllib.request, subprocess, os, re, json
-from ai_config import load_config
+from ai_config import load_config, detect_hardware_topology
 
 RE_STRATA = re.compile(
     r'prompt (\d+) tokens = (\d+) reused \+ (\d+) read in (\d+) ms \((\d+(?:\.\d+)?) tok/s\),\s*'
@@ -8,13 +13,40 @@ RE_STRATA = re.compile(
 )
 
 def fetch_json(url, timeout=0.3):
+    """Fetch and decode JSON from a local HTTP endpoint."""
     try:
         with urllib.request.urlopen(url, timeout=timeout) as r:
             return json.loads(r.read().decode("utf-8", errors="ignore"))
     except Exception:
         return None
 
+def get_numa_locality_status(cfg):
+    """Compute NUMA local memory hit percentage on multi-socket hosts or UMA on single-socket."""
+    topo = detect_hardware_topology()
+    if not topo.get("is_multi_numa"):
+        return "UMA / Single-Socket (100% Local)"
+    node = int(cfg.get("hardware", {}).get("numa_node", topo.get("gpu_numa_node", 0)))
+    stat_path = f"/sys/devices/system/node/node{node}/numastat"
+    if not os.path.exists(stat_path):
+        return f"Node {node} (numastat unavailable)"
+    try:
+        stats = {}
+        with open(stat_path, "r", encoding="utf-8") as f:
+            for line in f:
+                parts = line.split()
+                if len(parts) == 2:
+                    stats[parts[0]] = int(parts[1])
+        hit = stats.get("numa_hit", 0)
+        miss = stats.get("numa_miss", 0) + stats.get("numa_foreign", 0)
+        total = hit + miss
+        pct = round((hit / total) * 100, 2) if total > 0 else 100.0
+        warn = " [! High QPI Cross-Socket]" if pct < 95.0 else ""
+        return f"Node {node} Locality: {pct}%{warn}"
+    except Exception:
+        return f"Node {node} (unknown)"
+
 def parse_strata_session(slog):
+    """Parse token generation and prompt processing metrics from Strata engine logs."""
     if not os.path.exists(slog): return None
     try:
         with open(slog, "rb") as f:
@@ -41,6 +73,7 @@ def parse_strata_session(slog):
     except Exception: return None
 
 def get_llama_metrics(port):
+    """Scrape cumulative token and timing counters from llama.cpp Prometheus /metrics."""
     try:
         with urllib.request.urlopen(f"http://localhost:{port}/metrics", timeout=0.3) as r:
             txt = r.read().decode()
@@ -54,6 +87,7 @@ def get_llama_metrics(port):
     except Exception: return None
 
 def get_llama_kv_info(port):
+    """Query llama.cpp /slots and /props to calculate active KV-cache utilization."""
     slots = fetch_json(f"http://localhost:{port}/slots")
     if not isinstance(slots, list) or not slots: return None
     used = sum(int(s.get("n_past", 0) or len(s.get("cache_tokens", []))) for s in slots)
@@ -69,58 +103,61 @@ def is_port_open(port):
     try: urllib.request.urlopen(f"http://localhost:{port}/v1/models", timeout=0.3); return True
     except Exception: return False
 
-prev_tok, prev_t, llama_samples = 0.0, 0.0, []
-try:
-    while True:
-        cfg = load_config()
-        p_router, p_llama, p_strata = cfg["ports"]["router"], cfg["ports"]["llamacpp"], cfg["ports"]["strata"]
-        os.system("clear")
-        gpu = subprocess.check_output(
-            ["nvidia-smi", "--query-gpu=utilization.gpu,memory.used,temperature.gpu", "--format=csv,noheader"], text=True
-        ).strip()
-        gpu_util = int(gpu.split(",")[0].replace("%", "").strip())
-        r_stat = fetch_json(f"http://localhost:{p_router}/v1/status")
-        r_str = (f"Model: {r_stat.get('active_model') or 'none'} | Req: {r_stat.get('active_requests', 0)} aktiv"
-                 if r_stat else "Router: offline")
-        print(f"=== AI LIVE-MONITOR v0.4 ({time.strftime('%H:%M:%S')}) [{r_str}] ===")
-        print(f"RTX 3090: {gpu}\n")
+if __name__ == "__main__":
+    prev_tok, prev_t, llama_samples = 0.0, 0.0, []
+    try:
+        while True:
+            cfg = load_config()
+            p_router, p_llama, p_strata = cfg["ports"]["router"], cfg["ports"]["llamacpp"], cfg["ports"]["strata"]
+            os.system("clear")
+            gpu = subprocess.check_output(
+                ["nvidia-smi", "--query-gpu=utilization.gpu,memory.used,temperature.gpu,power.draw", "--format=csv,noheader,nounits"], text=True
+            ).strip()
+            parts = [x.strip() for x in gpu.split(",")]
+            gpu_util, mem_mb, temp_c, watts = int(parts[0]), int(float(parts[1])), int(parts[2]), float(parts[3])
+            r_stat = fetch_json(f"http://localhost:{p_router}/v1/status")
+            emb_tag = " | Emb: ON" if (r_stat and r_stat.get("embedding_active")) else ""
+            r_str = (f"Model: {r_stat.get('active_model') or 'none'} | Req: {r_stat.get('active_requests', 0)}{emb_tag}" if r_stat else "Router: offline")
+            print(f"=== AI LIVE-MONITOR v1.6 ({time.strftime('%H:%M:%S')}) [{r_str}] ===")
+            print(f"GPU: {gpu_util}% | VRAM: {mem_mb} MiB | {temp_c}°C | {watts:.0f}W | {get_numa_locality_status(cfg)}\n")
 
-        if is_port_open(p_strata):
-            st = parse_strata_session(cfg["paths"]["strata_log"])
-            state = "⚡ GENERATING..." if gpu_util > 25 else "Bereit (Idle)"
-            if st and not st.get("ready"):
-                c_str = f" | Cache: {st['cache']}" if st["cache"] else ""
-                print(f"  Strata (XL) : {state} ({st['reqs']} Req{c_str})")
-                print(f"    TG Tok/s  : Last {st['tg_last']:5.1f} | Min {st['tg_min']:5.1f} | Ø {st['tg_avg']:5.1f} | Max {st['tg_max']:5.1f}")
-                print(f"    PP Tok/s  : Last {st['pp_last']:6.1f} | Min {st['pp_min']:6.1f} | Ø {st['pp_avg']:6.1f} | Max {st['pp_max']:6.1f}")
-                print(f"    Tokens    : In {st['in_reused']+st['in_read']:,} ({st['in_read']:,} new / {st['in_reused']:,} Cache) | Out {st['out_tok']:,}")
+            if is_port_open(p_strata):
+                st = parse_strata_session(cfg["paths"]["strata_log"])
+                state = "⚡ GENERATING..." if gpu_util > 25 else "Ready (Idle)"
+                if st and not st.get("ready"):
+                    eff = f" ({st['tg_last']/watts:.2f} Tok/W)" if watts > 10 and gpu_util > 25 else ""
+                    c_str = f" | Cache: {st['cache']}" if st["cache"] else ""
+                    print(f"  Strata (XL) : {state} ({st['reqs']} Req{c_str})")
+                    print(f"    TG Tok/s  : Last {st['tg_last']:5.1f}{eff} | Min {st['tg_min']:5.1f} | Avg {st['tg_avg']:5.1f} | Max {st['tg_max']:5.1f}")
+                    print(f"    PP Tok/s  : Last {st['pp_last']:6.1f} | Min {st['pp_min']:6.1f} | Avg {st['pp_avg']:6.1f} | Max {st['pp_max']:6.1f}")
+                    print(f"    Tokens    : In {st['in_reused']+st['in_read']:,} ({st['in_read']:,} new / {st['in_reused']:,} Cache) | Out {st['out_tok']:,}")
+                else:
+                    print(f"  Strata (XL) : {state} (waiting for first request)")
             else:
-                print(f"  Strata (XL) : {state} (warte auf ersten Request)")
-        else:
-            print("  Strata (XL) : [offline]")
+                print("  Strata (XL) : [offline]")
 
-        m = get_llama_metrics(p_llama)
-        if m is None:
-            print("\n  llama.cpp   : [offline]")
-            prev_tok, llama_samples = 0.0, []
-        else:
-            g_tok, g_sec, p_tok, p_sec = m
-            now = time.time()
-            live = (g_tok - prev_tok) / (now - prev_t) if prev_tok > 0 and g_tok > prev_tok and (now - prev_t) > 0 else 0.0
-            if live > 1.0: llama_samples.append(live)
-            prev_tok, prev_t = g_tok, now
-            tg_avg, pp_avg = (g_tok / g_sec) if g_sec > 0 else 0.0, (p_tok / p_sec) if p_sec > 0 else 0.0
-            tg_min, tg_max = (min(llama_samples), max(llama_samples)) if llama_samples else (tg_avg, tg_avg)
-            status = f"⚡ AKTIV: {live:5.1f} Tok/s" if live > 0.5 else "Bereit (Idle)"
-            print(f"\n  llama.cpp   : {status}")
-            print(f"    TG Tok/s  : Min {tg_min:5.1f} | Ø {tg_avg:5.1f} | Max {tg_max:5.1f}")
-            print(f"    PP Tok/s  : Ø {pp_avg:6.1f}")
-            print(f"    Tokens    : In {int(p_tok):,} | Out {int(g_tok):,}")
-            kv = get_llama_kv_info(p_llama)
-            if kv and kv["total"] > 0:
-                warn = " [! >85% Context-Limit]" if kv["pct"] >= 85.0 else ""
-                print(f"    KV-Cache  : {kv['used']:,} / {kv['total']:,} Tokens ({kv['pct']}%){warn} | Slots: {kv['active_slots']}/{kv['slots']}")
-
-        time.sleep(0.8)
-except KeyboardInterrupt:
-    print("\nMonitor beendet.")
+            m = get_llama_metrics(p_llama)
+            if m is None:
+                print("\n  llama.cpp   : [offline]")
+                prev_tok, llama_samples = 0.0, []
+            else:
+                g_tok, g_sec, p_tok, p_sec = m
+                now = time.time()
+                live = (g_tok - prev_tok) / (now - prev_t) if prev_tok > 0 and g_tok > prev_tok and (now - prev_t) > 0 else 0.0
+                if live > 1.0: llama_samples.append(live)
+                prev_tok, prev_t = g_tok, now
+                tg_avg, pp_avg = (g_tok / g_sec) if g_sec > 0 else 0.0, (p_tok / p_sec) if p_sec > 0 else 0.0
+                tg_min, tg_max = (min(llama_samples), max(llama_samples)) if llama_samples else (tg_avg, tg_avg)
+                eff = f" ({live/watts:.2f} Tok/W)" if live > 0.5 and watts > 10 else ""
+                status = f"⚡ ACTIVE: {live:5.1f} Tok/s{eff}" if live > 0.5 else "Ready (Idle)"
+                print(f"\n  llama.cpp   : {status}")
+                print(f"    TG Tok/s  : Min {tg_min:5.1f} | Avg {tg_avg:5.1f} | Max {tg_max:5.1f}")
+                print(f"    PP Tok/s  : Avg {pp_avg:6.1f}")
+                print(f"    Tokens    : In {int(p_tok):,} | Out {int(g_tok):,}")
+                kv = get_llama_kv_info(p_llama)
+                if kv and kv["total"] > 0:
+                    warn = " [! >85% Context-Limit]" if kv["pct"] >= 85.0 else ""
+                    print(f"    KV-Cache  : {kv['used']:,} / {kv['total']:,} Tokens ({kv['pct']}%){warn} | Slots: {kv['active_slots']}/{kv['slots']}")
+            time.sleep(0.8)
+    except KeyboardInterrupt:
+        print("\nMonitor stopped.")
