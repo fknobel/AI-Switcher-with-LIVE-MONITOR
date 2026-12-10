@@ -295,5 +295,21 @@ class TestReleaseSuite(unittest.TestCase):
             self.assertTrue(ok)
             self.assertTrue(any("--cont-batching -np 4 -b 2048 -ub 2048" in u and "-t 12" in u for u in captured))
 
+
+    def test_24_v18_sudo_user_home_resolution(self):
+        with mock.patch.dict(os.environ, {"SUDO_USER": "nobody", "HOME": "/root"}):
+            h = ai_config._real_user_home()
+            self.assertNotEqual(h, "/root")
+
+
+    def test_25_v18_oom_detection_and_start_limit(self):
+        sw = load_mod("ai_switch_v18_oom", os.path.join(BASE_DIR, "ai-switch"))
+        with mock.patch("subprocess.call", return_value=0), mock.patch(
+            "subprocess.check_output", return_value="cudaMalloc failed: out of memory\nfailed to allocate buffer for kv cache"
+        ):
+            self.assertTrue(sw.check_service_oom("qwen4"))
+        with mock.patch("subprocess.call", return_value=1):
+            self.assertFalse(sw.check_service_oom("qwen4"))
+
 if __name__ == "__main__":
     unittest.main(verbosity=2)

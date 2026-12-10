@@ -84,7 +84,7 @@ def start_embedding_service(cfg):
     slots = int(emb.get("parallel_slots", 4))
     numa, numa_info = build_bg_numa_prefix(cfg)
     user = os.environ.get("SUDO_USER") or os.environ.get("USER") or "florian-knobel"
-    unit = f"[Unit]\nDescription=Local AI CPU Embedding Worker\nAfter=network.target local-fs.target\n\n[Service]\nType=simple\nUser={user}\nExecStart={numa}{cfg["paths"]["llama_bin"]} -m {model_path} --host 127.0.0.1 --port {port_emb} --embedding --pooling mean --cont-batching -np {slots} -b {ubatch} -ub {ubatch} -ngl 0 -c {ctx} -t {threads}\nRestart=on-failure\nRestartSec=5\n\n[Install]\nWantedBy=multi-user.target\n"
+    unit = f"[Unit]\nDescription=Local AI CPU Embedding Worker\nAfter=network.target local-fs.target\n\n[Service]\nType=simple\nUser={user}\nExecStart={numa}{cfg["paths"]["llama_bin"]} -m {model_path} --host 127.0.0.1 --port {port_emb} --embedding --pooling mean --cont-batching -np {slots} -b {ubatch} -ub {ubatch} -ngl 0 -c {ctx} -t {threads}\nStartLimitIntervalSec=30\nStartLimitBurst=2\nRestart=on-failure\nRestartSec=3\n\n[Install]\nWantedBy=multi-user.target\n"
     subprocess.run(["sudo", "tee", f"/etc/systemd/system/{svc_emb}.service"], input=unit, text=True, stdout=subprocess.DEVNULL, check=True)
     subprocess.run(["sudo", "systemctl", "daemon-reload"], check=True)
     subprocess.run(["sudo", "systemctl", "start", svc_emb], check=True)
@@ -248,6 +248,16 @@ def check_vram_guard(cfg, prof):
         return True, f"VRAM Guard OK ({avail_mb} MiB available >= {req_mb} MiB)"
     except Exception as e:
         return True, f"VRAM Guard skipped ({e})"
+
+def check_service_oom(service_name):
+    """Return True if systemd service failed due to a CUDA out-of-memory allocation error."""
+    if subprocess.call(["systemctl", "is-failed", "--quiet", service_name]) != 0:
+        return False
+    try:
+        out = subprocess.check_output(["journalctl", "-u", service_name, "-n", "25", "--no-pager"], text=True, stderr=subprocess.DEVNULL)
+        return any(k in out for k in ("cudaMalloc failed: out of memory", "failed to allocate CUDA", "failed to allocate buffer for kv cache"))
+    except Exception:
+        return False
 
 def main():
     """CLI entrypoint for profile switching, page-cache preloading, and VRAM release."""

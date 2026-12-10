@@ -118,7 +118,7 @@ if __name__ == "__main__":
             r_stat = fetch_json(f"http://127.0.0.1:{p_router}/v1/status")
             emb_tag = " | Emb: ON" if (r_stat and r_stat.get("embedding_active")) else ""
             r_str = (f"Model: {r_stat.get('active_model') or 'none'} | Req: {r_stat.get('active_requests', 0)}{emb_tag}" if r_stat else "Router: offline")
-            print(f"=== AI LIVE-MONITOR v1.7 ({time.strftime('%H:%M:%S')}) [{r_str}] ===")
+            print(f"=== AI LIVE-MONITOR v1.8 ({time.strftime('%H:%M:%S')}) [{r_str}] ===")
             print(f"GPU: {gpu_util}% | VRAM: {mem_mb} MiB | {temp_c}°C | {watts:.0f}W | {get_numa_locality_status(cfg)}\n")
 
             if is_port_open(p_strata):
@@ -138,7 +138,16 @@ if __name__ == "__main__":
 
             m = get_llama_metrics(p_llama)
             if m is None:
-                print("\n  llama.cpp   : [offline]")
+                oom_msg = "[offline]"
+                svc_l = cfg.get("services", {}).get("llamacpp", "qwen4")
+                if subprocess.call(["systemctl", "is-failed", "--quiet", svc_l]) == 0:
+                    try:
+                        jl = subprocess.check_output(["journalctl", "-u", svc_l, "-n", "20", "--no-pager"], text=True, stderr=subprocess.DEVNULL)
+                        if any(k in jl for k in ("cudaMalloc failed: out of memory", "failed to allocate CUDA", "failed to allocate buffer for kv cache")):
+                            oom_msg = "[!] VRAM OOM (failed — reduce context -c or use kv_type=q4_0)"
+                    except Exception:
+                        pass
+                print(f"\n  llama.cpp   : {oom_msg}")
                 prev_tok, llama_samples = 0.0, []
             else:
                 g_tok, g_sec, p_tok, p_sec = m

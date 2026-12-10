@@ -219,9 +219,27 @@ class AITrayApp:
             except Exception:
                 pass
         else:
-            self.ind.set_icon_full(ensure_svg(cfg["paths"]["icons_dir"], "OFF", "#475569"), "OFF")
-            self.lbl_model.set_label("Status: No AI model active (VRAM free)")
-            self.lbl_tg.set_label("TG: --"); self.lbl_pp.set_label("PP: --"); self.lbl_tok.set_label("Tokens: --")
+            oom = False
+            if subprocess.call(["systemctl", "is-failed", "--quiet", cfg["services"]["llamacpp"]]) == 0:
+                try:
+                    jlog = subprocess.check_output(["journalctl", "-u", cfg["services"]["llamacpp"], "-n", "25", "--no-pager"], text=True, stderr=subprocess.DEVNULL)
+                    oom = any(k in jlog for k in ("cudaMalloc failed: out of memory", "failed to allocate CUDA", "failed to allocate buffer for kv cache"))
+                except Exception:
+                    pass
+            if oom:
+                self.ind.set_icon_full(ensure_svg(cfg["paths"]["icons_dir"], "OOM", "#ef4444"), "OOM")
+                self.lbl_model.set_label("[!] VRAM OOM — reduce context (-c) or set kv_type=q4_0")
+                self.lbl_tg.set_label("CUDA allocation exceeded 24 GB VRAM (restart loop halted)")
+                self.lbl_pp.set_label("Tip: close GPU apps or lower -c in Control Center")
+                self.lbl_tok.set_label("Tokens: --")
+                if not getattr(self, "_oom_notified", False):
+                    self._oom_notified = True
+                    subprocess.Popen(["notify-send", "-u", "critical", "AI Switcher: VRAM Overflow (OOM)", "Model exceeded 24 GB VRAM during startup. Reduce context (-c) or use kv_type=q4_0."], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+            else:
+                self._oom_notified = False
+                self.ind.set_icon_full(ensure_svg(cfg["paths"]["icons_dir"], "OFF", "#475569"), "OFF")
+                self.lbl_model.set_label("Status: No AI model active (VRAM free)")
+                self.lbl_tg.set_label("TG: --"); self.lbl_pp.set_label("PP: --"); self.lbl_tok.set_label("Tokens: --")
         return True
 
 if __name__ == "__main__":

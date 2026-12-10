@@ -1,4 +1,4 @@
-# AI-Switcher with LIVE-MONITOR (`v1.7`)
+# AI-Switcher with LIVE-MONITOR (`v1.8`)
 
 A lightweight, zero-overhead **Local AI Model Switcher, Smart Auto-Switching Reverse-Proxy Router, System-Tray Applet, Modern GTK3 Control Center, VS Code Auto-Configurator, and Real-Time Terminal Monitor** built and tested on **Ubuntu 26.04 LTS** for Linux workstations running **llama.cpp** and **Strata Engine** side by side.
 
@@ -6,7 +6,7 @@ Designed and battle-tested on an **HP Z840 Dual-Xeon Workstation** with **256 GB
 
 ## Visual Preview
 
-### System Tray & Workflow Presets (`ai-tray.py` v1.7)
+### System Tray & Workflow Presets (`ai-tray.py` v1.8)
 ![System Tray Menu](docs/images/tray_menu.png)
 
 ### Dark-Card Control Center (`ai_settings_gui.py`)
@@ -32,7 +32,7 @@ Designed and battle-tested on an **HP Z840 Dual-Xeon Workstation** with **256 GB
 * **Modern GTK3 Control Center (`ai_config.py` & `ai_settings_gui.py`):** Dark-card GTK3 interface (`HeaderBar` + `StackSwitcher`) to manage model profiles, GGUF paths, badges, ports, CPU threads, NUMA binding, IDE auto-sync, and logging settings in `~/.config/ai-switcher/config.json`.
 * **Automatic VS Code IDE Sync (`ai_ide_sync.py`):** Keeps **Cline** (`state.vscdb`) and **Continue** (`~/.continue/config.yaml`) synchronized with timestamped backups.
 * **Desktop System-Tray & Live Terminal Monitor (`ai-tray.py` & `ai-monitor.py`):** 1-click **Workflow Presets** (`Coding Mode`, `Deep Research Mode`, `Gaming Mode`), dynamic SVG badges, and a 0.8s CLI dashboard showing live `Tok/W` efficiency, NUMA locality / single-socket UMA status, and KV-cache utilization.
-* **Automated Pre-Release Test Suite (`tests/test_release_suite.py`):** **23/23 automated tests** covering syntax, schema migration, single/multi-socket topology detection, smart task/context routing, KV-cache slot snapshots, CPU embeddings, VRAM guard, and energy analytics.
+* **Automated Pre-Release Test Suite (`tests/test_release_suite.py`):** **25/25 automated tests** covering syntax, schema migration, single/multi-socket topology detection, smart task/context routing, KV-cache slot snapshots, CPU embeddings, VRAM guard, and energy analytics.
 
 ## Reference Benchmarks (RTX 3090 24 GB @ 330W / 1800 MHz / P0 Mem)
 
@@ -57,14 +57,19 @@ ai-switch preload gemma4            # Pre-warm GGUF weights into local RAM page 
 ai-switch embed-on                  # Start zero-VRAM CPU embedding worker (Port 8082)
 ai-switch off                       # Stop all AI services, save KV slot & free 24 GB VRAM
 python3 scripts/ai-monitor.py       # Launch terminal live monitor
-python3 tests/test_release_suite.py # Run 23/23 automated verification tests
+python3 tests/test_release_suite.py # Run 25/25 automated verification tests
 ```
+
+### Troubleshooting: VRAM Overflow (CUDA OOM) & Start/Stop Behavior
+- **Why a model may start and stop repeatedly:** While the pre-flight VRAM guard checks static model weights, large context windows (`-c 65536`–`131072`) or background desktop GPU usage (browsers, video editors) can cause `llama-server` to hit `cudaMalloc failed: out of memory` when allocating KV-cache or compute buffers.
+- **Automatic Restart-Loop Protection (`v1.8`):** Generated systemd units enforce `StartLimitIntervalSec=30` and `StartLimitBurst=2` so failed OOM startups halt cleanly after 2 attempts instead of looping indefinitely.
+- **Direct GUI & Live-Monitor Alerting (`v1.8`):** Both `ai-tray.py` (red `OOM` tray badge + critical desktop notification) and `ai-monitor.py` (`[!] VRAM OOM`) detect `cudaMalloc` / KV-cache allocation errors in `journalctl` and display actionable guidance (`reduce context -c` or set `kv_type=q4_0`).
 
 ## License
 
 Released under the [MIT License](LICENSE).
 
-### What's New in v1.7 (Performance & I/O Tuning)
+### What's New in v1.8 (Performance & I/O Tuning)
 - **Parallel NUMA Preloader & `mincore` Residency Skip:** Multi-threaded shard preloading (`preload_workers`) with `POSIX_FADV_WILLNEED` + `POSIX_FADV_SEQUENTIAL` and instant skip when pages are already cached.
 - **Smart NUMA Page-Cache Eviction:** Automatically drops stale GGUF shards (`POSIX_FADV_DONTNEED`) on switch when local NUMA node memory is tight.
 - **Per-Profile KV-Cache Overrides & `tmpfs` Slot Snapshots:** Profile-level `kv_type` / `cache_ram_mb` / `flash_attn` overrides plus configurable `slot_cache_dir` (e.g., `/tmp/ai-slot-cache`).

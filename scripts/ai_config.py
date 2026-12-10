@@ -92,7 +92,7 @@ def _build_default_config():
     topo = detect_hardware_topology()
     rec_cache_ram = min(16384, max(2048, topo["total_ram_mb"] // 8))
     return {
-        "version": "1.7",
+        "version": "1.8",
         "paths": {
             "base_dir": "/mnt/programme/Local_Ai/Basic_Config",
             "model_dir": "/mnt/programme/Local_Ai/models",
