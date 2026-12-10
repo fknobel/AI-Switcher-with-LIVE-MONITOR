@@ -7,6 +7,8 @@ VERSION="$2"
 
 echo "--> [1/4] Aktuelle Produktiv-Dateien ins Repo synchronisieren..."
 cp /mnt/programme/Local_Ai/Basic_Config/ai-switch "$PROJ_DIR/scripts/"
+cp /mnt/programme/Local_Ai/Basic_Config/ai_config.py "$PROJ_DIR/scripts/"
+mkdir -p "$PROJ_DIR/tests" && cp /mnt/programme/Local_Ai/Basic_Config/tests/test_release_suite.py "$PROJ_DIR/tests/"
 cp /mnt/programme/Local_Ai/Basic_Config/ai-router.py "$PROJ_DIR/scripts/"
 cp /mnt/programme/Local_Ai/Basic_Config/ai-tray.py "$PROJ_DIR/scripts/"
 cp /mnt/programme/Local_Ai/Basic_Config/ai-monitor.py "$PROJ_DIR/scripts/"

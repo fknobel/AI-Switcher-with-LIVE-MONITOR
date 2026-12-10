@@ -63,3 +63,10 @@ python3 scripts/ai_settings_gui.py # Open modern GTK3 Control Center
 ## License
 
 Released under the [MIT License](LICENSE).
+
+## What's New in v1.0
+- **Zero-Click API Auto-Switching (`ai-router.py`):** Automatically switches the active backend model (`llama.cpp` or Strata) when an incoming `/v1/chat/completions` request specifies a different configured profile, waits for `/health`, and seamlessly forwards the request.
+- **Unified `/v1/models` Endpoint:** Exposes all configured profiles on port `8085` for instant selection in Cline, Continue, or Open WebUI.
+- **VRAM Pre-Flight Guard (`ai-switch`):** Checks available GPU VRAM (ignoring replaceable AI server allocations) before loading a model and blocks with a desktop alert (`notify-send`) if third-party workloads occupy too much memory.
+- **Bidirectional GPU Power Hooks:** Automatically sets `330W` (`work`) when activating an AI profile and drops to `280W` (`silent`) on unload (`off` or idle timeout).
+- **Automated Pre-Release Test Suite (`tests/test_release_suite.py`):** Verifies syntax, schema migration, VRAM guard logic, power hooks, router auto-switching, and 4 MB log-rotation telemetry.

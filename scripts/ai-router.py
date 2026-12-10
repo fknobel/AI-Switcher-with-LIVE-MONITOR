@@ -3,25 +3,40 @@ import http.server, socketserver, urllib.request, os, re, json, time, subprocess
 from ai_config import load_config
 
 LOG_LOCK = threading.Lock()
+SWITCH_LOCK = threading.Lock()
 ACTIVE_LOG = {"dir": None, "key": None, "path": None}
+LAST_ACTIVITY = time.time()
 RE_STRATA = re.compile(r'prompt (\d+) tokens = (\d+) reused \+ (\d+) read in (\d+) ms \((\d+(?:\.\d+)?) tok/s\),\s*(\d+) generated in (\d+) ms \((\d+(?:\.\d+)?) tok/s\)')
 
 def slugify(txt):
     return re.sub(r'[^a-zA-Z0-9._-]+', '-', (txt or "unknown").strip()).strip('-').lower()[:48] or "unknown"
 
+def resolve_profile(cfg, model_name):
+    if not model_name: return None
+    q = model_name.strip().lower()
+    for p in cfg.get("profiles", []):
+        if q in (p["id"].lower(), p["label"].lower(), p["desc"].lower()): return p
+    for p in cfg.get("profiles", []):
+        if p["id"].lower() in q: return p
+    return None
+
+def get_active_profile_id(cfg):
+    for eng_key, svc_key in (("strata", "strata"), ("llamacpp", "llamacpp")):
+        svc = cfg["services"][svc_key]
+        try:
+            if subprocess.check_output(["systemctl", "is-active", svc], text=True, stderr=subprocess.DEVNULL, timeout=0.5).strip() != "active":
+                continue
+            if eng_key == "strata": return "qwen4-strata"
+            desc = subprocess.check_output(["systemctl", "show", "-p", "Description", "--value", svc], text=True, timeout=0.5).strip()
+            for p in cfg.get("profiles", []):
+                if p.get("engine") == "llamacpp" and (p["desc"] in desc or p["id"] in desc.lower()): return p["id"]
+        except Exception:
+            pass
+    return None
+
 def detect_engine_model(cfg, target_port, req_body):
     engine = "strata" if target_port == cfg["ports"]["strata"] else "llamacpp"
-    model = ""
-    svc = cfg["services"]["strata" if engine == "strata" else "llamacpp"]
-    try:
-        desc = subprocess.check_output(["systemctl", "show", "-p", "Description", "--value", svc], text=True, timeout=0.5).strip()
-        for p in cfg.get("profiles", []):
-            if p.get("engine") == engine and (p["id"] in desc.lower() or p["desc"] in desc):
-                model = p["id"]; break
-        if not model and desc:
-            model = desc.split("-")[-1].split("(")[0].strip()
-    except Exception:
-        pass
+    model = get_active_profile_id(cfg) or ""
     if not model and req_body:
         try:
             rj = json.loads(req_body.decode("utf-8", errors="ignore"))
@@ -58,8 +73,8 @@ def extract_telemetry(cfg, target_port, resp_bytes):
 
 def update_index(log_dir, filename, log_path, engine, model, ts, tele):
     idx_path = os.path.join(log_dir, "ai_logs_index.json")
-    try: idx = json.load(open(idx_path, "r", encoding="utf-8")) if os.path.exists(idx_path) else {"version": "0.5", "files": {}}
-    except Exception: idx = {"version": "0.5", "files": {}}
+    try: idx = json.load(open(idx_path, "r", encoding="utf-8")) if os.path.exists(idx_path) else {"version": "1.0", "files": {}}
+    except Exception: idx = {"version": "1.0", "files": {}}
     files = idx.setdefault("files", {})
     rec = files.get(filename) or {"file": filename, "engine": engine, "model": model, "created_at": ts, "updated_at": ts, "size_bytes": 0, "requests": 0,
         "tokens": {"in_total": 0, "in_new": 0, "in_cached": 0, "out_total": 0}, "tg_tok_s": {"min": None, "avg": None, "max": None},
@@ -105,13 +120,58 @@ def write_log(cfg, target_port, method, path, req_body, status, resp_bytes, dura
         except Exception:
             pass
 
+def idle_watchdog():
+    while True:
+        time.sleep(30)
+        cfg = load_config()
+        timeout_min = float(cfg.get("hardware", {}).get("idle_timeout_min", 0))
+        if timeout_min > 0 and (time.time() - LAST_ACTIVITY) >= timeout_min * 60:
+            if get_active_profile_id(cfg):
+                subprocess.run([os.path.join(cfg["paths"]["base_dir"], "ai-switch"), "off"], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+
 class RouterHandler(http.server.BaseHTTPRequestHandler):
     def do_GET(self): self.forward("GET")
     def do_POST(self): self.forward("POST")
+    def is_up(self, port):
+        try: urllib.request.urlopen(f"http://localhost:{port}/v1/models", timeout=0.3); return True
+        except Exception: return False
+
+    def ensure_requested_model(self, cfg, body):
+        if not body or not cfg.get("automation", {}).get("auto_switch_on_request", True): return True, ""
+        try: req_model = json.loads(body.decode("utf-8", errors="ignore")).get("model", "")
+        except Exception: return True, ""
+        target_prof = resolve_profile(cfg, req_model)
+        if not target_prof: return True, ""
+        with SWITCH_LOCK:
+            if get_active_profile_id(cfg) == target_prof["id"]: return True, ""
+            sw_bin = os.path.join(cfg["paths"]["base_dir"], "ai-switch")
+            res = subprocess.run([sw_bin, target_prof["id"], "--no-ide-sync"], capture_output=True, text=True)
+            if res.returncode != 0: return False, (res.stdout + res.stderr).strip() or "Auto-switch failed"
+            port = cfg["ports"]["strata" if target_prof.get("engine") == "strata" else "llamacpp"]
+            deadline = time.time() + float(cfg.get("automation", {}).get("switch_timeout_sec", 90))
+            while time.time() < deadline:
+                if self.is_up(port): return True, ""
+                time.sleep(0.5)
+            return False, f"Timeout waiting for {target_prof['id']} on port {port}"
+
     def forward(self, method):
+        global LAST_ACTIVITY
+        LAST_ACTIVITY = time.time()
         cfg = load_config()
+        if method == "GET" and self.path.rstrip("/") == "/v1/models":
+            models = [{"id": p["id"], "object": "model", "owned_by": p.get("engine", "local"), "description": p.get("desc", "")} for p in cfg.get("profiles", [])]
+            payload = json.dumps({"object": "list", "data": models}).encode("utf-8")
+            self.send_response(200); self.send_header("Content-Type", "application/json"); self.send_header("Content-Length", str(len(payload)))
+            self.end_headers(); self.wfile.write(payload); return
+
         length = int(self.headers.get("Content-Length", 0))
         body = self.rfile.read(length) if length else None
+        if method == "POST":
+            ok, err_msg = self.ensure_requested_model(cfg, body)
+            if not ok:
+                payload = json.dumps({"error": {"message": err_msg, "type": "vram_or_switch_error"}}).encode("utf-8")
+                self.send_response(503); self.send_header("Content-Type", "application/json"); self.end_headers(); self.wfile.write(payload); return
+
         headers = {k: v for k, v in self.headers.items() if k.lower() not in ("host", "content-length")}
         p_strata, p_llama = cfg["ports"]["strata"], cfg["ports"]["llamacpp"]
         target_port = p_strata if (cfg["hardware"].get("strata_enabled", True) and self.is_up(p_strata)) else p_llama
@@ -127,17 +187,15 @@ class RouterHandler(http.server.BaseHTTPRequestHandler):
                 while chunk := resp.read(4096):
                     self.wfile.write(chunk); self.wfile.flush()
                     if do_log: collected.extend(chunk)
+                LAST_ACTIVITY = time.time()
                 if do_log: write_log(cfg, target_port, method, self.path, body, resp.status, collected, time.perf_counter() - t0)
         except Exception as e:
             self.send_response(502); self.end_headers(); err = str(e).encode(); self.wfile.write(err)
             if do_log: write_log(cfg, target_port, method, self.path, body, 502, err, time.perf_counter() - t0)
-    def is_up(self, port):
-        try: urllib.request.urlopen(f"http://localhost:{port}/v1/models", timeout=0.3); return True
-        except Exception: return False
     def log_message(self, *args): pass
 
-class ThreadingHTTPServer(socketserver.ThreadingMixIn, http.server.HTTPServer):
-    daemon_threads = True
+class ThreadingHTTPServer(socketserver.ThreadingMixIn, http.server.HTTPServer): daemon_threads = True
 
 if __name__ == "__main__":
+    threading.Thread(target=idle_watchdog, daemon=True).start()
     ThreadingHTTPServer(("127.0.0.1", load_config()["ports"]["router"]), RouterHandler).serve_forever()

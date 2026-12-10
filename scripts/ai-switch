@@ -1,74 +1,95 @@
 #!/usr/bin/env python3
-import sys, os, glob, subprocess
+import sys, os, glob, subprocess, time
 
 sys.path.insert(0, "/mnt/programme/Local_Ai/Basic_Config")
 from ai_config import load_config
 from ai_ide_sync import sync_all_ides
 
-cfg = load_config()
-mode = sys.argv[1] if len(sys.argv) > 1 else ""
-profiles = {p["id"]: p for p in cfg.get("profiles", [])}
-svc_llama = cfg["services"]["llamacpp"]
-svc_strata = cfg["services"]["strata"]
+def notify(title, body, urgency="normal"):
+    try: subprocess.run(["notify-send", "-u", urgency, "-i", "dialog-warning", title, body], stderr=subprocess.DEVNULL)
+    except Exception: pass
 
-if not mode:
-    print("Verwendung: ai-switch <profil>\n  off -> Alle KI-Server stoppen")
-    for p in cfg.get("profiles", []):
-        print(f"  {p['id']:14s} -> {p['desc']}")
-    sys.exit(0)
+def apply_gpu_hook(cfg, state):
+    auto = cfg.get("automation", {})
+    helper = cfg.get("paths", {}).get("gpu_helper", "/usr/local/bin/gpu-tray-helper")
+    if not auto.get("gpu_power_hook_enabled", True) or not os.path.exists(helper): return
+    prof = auto.get("gpu_profile_active" if state == "active" else "gpu_profile_idle", "work" if state == "active" else "silent")
+    subprocess.run(["sudo", "-n", helper, prof], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
 
-subprocess.run(["sudo", "systemctl", "stop", svc_llama, svc_strata], stderr=subprocess.DEVNULL)
+def check_vram_guard(cfg, prof):
+    auto = cfg.get("automation", {})
+    if not auto.get("vram_guard_enabled", True): return True, ""
+    req_mb = int(prof.get("min_vram_mb", 14000)) + int(auto.get("vram_safety_margin_mb", 1024))
+    try:
+        total_mb = int(subprocess.check_output(["nvidia-smi", "--query-gpu=memory.total", "--format=csv,noheader,nounits"], text=True).strip().splitlines()[0])
+        apps = subprocess.check_output(["nvidia-smi", "--query-compute-apps=process_name,used_memory", "--format=csv,noheader,nounits"], text=True).strip().splitlines()
+        external_mb = 0
+        for line in apps:
+            if "," not in line: continue
+            pname, mem = [x.strip() for x in line.split(",", 1)]
+            if not any(k in pname.lower() for k in ("llama-server", "strata")):
+                external_mb += int(float(mem))
+        avail_mb = total_mb - external_mb
+        if avail_mb < req_mb:
+            return False, f"VRAM Guard: {avail_mb} MiB free, {req_mb} MiB required (external apps use {external_mb} MiB)."
+        return True, f"VRAM Guard OK ({avail_mb} MiB available >= {req_mb} MiB)"
+    except Exception as e:
+        return True, f"VRAM Guard skipped ({e})"
 
-if mode == "off":
-    print("[OK] Alle KI-Dienste gestoppt – volle VRAM-Kapazität ist frei!")
-    subprocess.run(["nvidia-smi", "--query-gpu=name,memory.used,memory.total", "--format=csv"])
-    sys.exit(0)
+def main():
+    cfg = load_config()
+    args = [a for a in sys.argv[1:] if not a.startswith("--")]
+    flags = {a for a in sys.argv[1:] if a.startswith("--")}
+    mode = args[0] if args else ""
+    profiles = {p["id"]: p for p in cfg.get("profiles", [])}
+    svc_llama, svc_strata = cfg["services"]["llamacpp"], cfg["services"]["strata"]
 
-prof = profiles.get(mode)
-if not prof:
-    print(f"Unbekanntes Profil: {mode}")
-    sys.exit(1)
+    if not mode:
+        print("Usage: ai-switch <profile> [--no-ide-sync]\n  off -> Stop all AI servers")
+        for p in cfg.get("profiles", []): print(f"  {p['id']:14s} -> {p['desc']}")
+        sys.exit(0)
 
-if prof.get("engine") == "strata":
-    print(f"Starte {prof['desc']}...")
-    subprocess.run(["sudo", "systemctl", "start", svc_strata], check=True)
-    subprocess.run(["sleep", "5"])
-    subprocess.run(["systemctl", "is-active", svc_strata])
-    if cfg.get("ide", {}).get("auto_sync", True):
+    if mode == "off":
+        subprocess.run(["sudo", "systemctl", "stop", svc_llama, svc_strata], stderr=subprocess.DEVNULL)
+        apply_gpu_hook(cfg, "idle")
+        print("[OK] All AI services stopped – full VRAM capacity freed!")
+        subprocess.run(["nvidia-smi", "--query-gpu=name,memory.used,memory.total", "--format=csv"])
+        sys.exit(0)
+
+    prof = profiles.get(mode)
+    if not prof:
+        print(f"Unknown profile: {mode}"); sys.exit(1)
+
+    ok, msg = check_vram_guard(cfg, prof)
+    if not ok:
+        print(f"[BLOCKED] {msg}"); notify("AI-Switcher VRAM Guard", msg, "critical"); sys.exit(2)
+    print(f"[INFO] {msg}")
+
+    subprocess.run(["sudo", "systemctl", "stop", svc_llama, svc_strata], stderr=subprocess.DEVNULL)
+    apply_gpu_hook(cfg, "active")
+
+    if prof.get("engine") == "strata":
+        print(f"Starting {prof['desc']}...")
+        subprocess.run(["sudo", "systemctl", "start", svc_strata], check=True)
+        time.sleep(3)
+        subprocess.run(["systemctl", "is-active", svc_strata])
+    else:
+        pat = prof.get("pattern", "")
+        matches = sorted(glob.glob(pat if os.path.isabs(pat) else os.path.join(cfg["paths"]["model_dir"], pat)))
+        if not matches:
+            print(f"Model not found for pattern: {pat}"); sys.exit(1)
+        hw = cfg["hardware"]
+        numa = f"/usr/bin/numactl --cpunodebind={hw['numa_node']} --membind={hw['numa_node']} " if hw.get("numa_enabled") else ""
+        fa = "-fa on " if hw.get("flash_attn", True) else ""
+        user = os.environ.get("SUDO_USER") or os.environ.get("USER") or "florian-knobel"
+        unit = f"[Unit]\nDescription=Local AI Server - {prof['desc']}\nAfter=network.target local-fs.target\nConflicts={svc_strata}.service\n\n[Service]\nType=simple\nUser={user}\nEnvironment=\"GGML_CUDA_ENABLE_UNIFIED_MEMORY=0\"\nExecStart={numa}{cfg['paths']['llama_bin']} -m {matches[0]} --host 127.0.0.1 --port {cfg['ports']['llamacpp']} --jinja -np 1 -ngl 99 --load-mode none --lazy-mode off {fa}--cache-type-k {hw['kv_type']} --cache-type-v {hw['kv_type']} --cache-ram {hw['cache_ram_mb']} --cache-reuse 256 -t {hw['threads']} --slot-save-path {cfg['paths']['cache_dir']} {prof.get('flags', '')}\nRestart=on-failure\nRestartSec=5\n\n[Install]\nWantedBy=multi-user.target\n"
+        subprocess.run(["sudo", "tee", f"/etc/systemd/system/{svc_llama}.service"], input=unit, text=True, stdout=subprocess.DEVNULL, check=True)
+        subprocess.run(["sudo", "systemctl", "daemon-reload"], check=True)
+        subprocess.run(["sudo", "systemctl", "start", svc_llama], check=True)
+        print(f"[OK] Activated: {prof['desc']} (Port {cfg['ports']['llamacpp']})")
+
+    if "--no-ide-sync" not in flags and cfg.get("ide", {}).get("auto_sync", True):
         print("[IDE] " + sync_all_ides().replace("\n", " | "))
-    sys.exit(0)
 
-pat = prof.get("pattern", "")
-matches = sorted(glob.glob(pat if os.path.isabs(pat) else os.path.join(cfg["paths"]["model_dir"], pat)))
-if not matches:
-    print(f"Modell nicht gefunden für Muster: {pat}")
-    sys.exit(1)
-
-hw = cfg["hardware"]
-numa = f"/usr/bin/numactl --cpunodebind={hw['numa_node']} --membind={hw['numa_node']} " if hw.get("numa_enabled") else ""
-fa = "-fa on " if hw.get("flash_attn", True) else ""
-user = os.environ.get("SUDO_USER") or os.environ.get("USER") or "florian-knobel"
-
-unit = f"""[Unit]
-Description=Local AI Server - {prof['desc']}
-After=network.target local-fs.target
-Conflicts={svc_strata}.service
-
-[Service]
-Type=simple
-User={user}
-Environment="GGML_CUDA_ENABLE_UNIFIED_MEMORY=0"
-ExecStart={numa}{cfg['paths']['llama_bin']} -m {matches[0]} --host 127.0.0.1 --port {cfg['ports']['llamacpp']} --jinja -np 1 -ngl 99 --load-mode none --lazy-mode off {fa}--cache-type-k {hw['kv_type']} --cache-type-v {hw['kv_type']} --cache-ram {hw['cache_ram_mb']} --cache-reuse 256 -t {hw['threads']} --slot-save-path {cfg['paths']['cache_dir']} {prof.get('flags', '')}
-Restart=on-failure
-RestartSec=5
-
-[Install]
-WantedBy=multi-user.target
-"""
-subprocess.run(["sudo", "tee", f"/etc/systemd/system/{svc_llama}.service"], input=unit, text=True, stdout=subprocess.DEVNULL, check=True)
-subprocess.run(["sudo", "systemctl", "daemon-reload"], check=True)
-subprocess.run(["sudo", "systemctl", "start", svc_llama], check=True)
-print(f"[OK] Aktiviert: {prof['desc']} (Port {cfg['ports']['llamacpp']})")
-
-if cfg.get("ide", {}).get("auto_sync", True):
-    print("[IDE] " + sync_all_ides().replace("\n", " | "))
+if __name__ == "__main__":
+    main()

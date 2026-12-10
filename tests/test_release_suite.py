@@ -1,0 +1,83 @@
+#!/usr/bin/env python3
+import os, sys, json, tempfile, unittest, threading, urllib.request, py_compile
+from unittest import mock
+
+BASE_DIR = "/mnt/programme/Local_Ai/Basic_Config"
+sys.path.insert(0, BASE_DIR)
+import importlib.util, importlib.machinery
+
+def load_mod(name, path):
+    loader = importlib.machinery.SourceFileLoader(name, path)
+    spec = importlib.util.spec_from_loader(name, loader)
+    mod = importlib.util.module_from_spec(spec)
+    loader.exec_module(mod)
+    return mod
+
+ai_config = load_mod("ai_config", os.path.join(BASE_DIR, "ai_config.py"))
+ai_switch = load_mod("ai_switch", os.path.join(BASE_DIR, "ai-switch"))
+ai_router = load_mod("ai_router", os.path.join(BASE_DIR, "ai-router.py"))
+
+class TestReleaseSuite(unittest.TestCase):
+    def test_01_syntax_all_scripts(self):
+        files = ["ai_config.py", "ai-switch", "ai-router.py", "ai-tray.py", "ai-monitor.py", "ai_settings_gui.py", "ai_ide_sync.py", "ai_logs_view.py", os.path.expanduser("~/.local/bin/gpu-tray.py")]
+        for f in files:
+            p = f if os.path.isabs(f) else os.path.join(BASE_DIR, f)
+            if os.path.exists(p): py_compile.compile(p, doraise=True)
+
+    def test_02_config_v1_schema(self):
+        cfg = ai_config.load_config()
+        self.assertIn("automation", cfg)
+        self.assertTrue(len(cfg["profiles"]) >= 5)
+        self.assertTrue(all("min_vram_mb" in p for p in cfg["profiles"]))
+
+    def test_03_vram_guard_block_and_allow(self):
+        cfg = ai_config.load_config()
+        prof = {"id": "gemma4-31b", "min_vram_mb": 19500}
+        with mock.patch("subprocess.check_output", side_effect=["24576\n", "resolve, 12000\n"]):
+            ok, msg = ai_switch.check_vram_guard(cfg, prof)
+            self.assertFalse(ok)
+            self.assertIn("VRAM Guard", msg)
+        with mock.patch("subprocess.check_output", side_effect=["24576\n", "llama-server, 18000\n"]):
+            ok, _ = ai_switch.check_vram_guard(cfg, prof)
+            self.assertTrue(ok)
+
+    def test_04_gpu_power_hook(self):
+        cfg = ai_config.load_config()
+        with mock.patch("os.path.exists", return_value=True), mock.patch("subprocess.run") as m_run:
+            ai_switch.apply_gpu_hook(cfg, "active")
+            m_run.assert_called_with(["sudo", "-n", cfg["paths"]["gpu_helper"], "work"], stdout=-3, stderr=-3)
+
+    def test_05_router_unified_models_and_autoswitch(self):
+        cfg = ai_config.load_config()
+        srv = ai_router.ThreadingHTTPServer(("127.0.0.1", 0), ai_router.RouterHandler)
+        port = srv.server_address[1]
+        threading.Thread(target=srv.serve_forever, daemon=True).start()
+        try:
+            with urllib.request.urlopen(f"http://127.0.0.1:{port}/v1/models", timeout=2) as r:
+                data = json.loads(r.read().decode())
+                ids = [m["id"] for m in data["data"]]
+                self.assertIn("qwen4-strata", ids)
+                self.assertIn("gemma4", ids)
+            with mock.patch.object(ai_router, "get_active_profile_id", side_effect=["qwen4-strata", "gemma4"]), \
+                 mock.patch.object(ai_router.RouterHandler, "is_up", return_value=True), \
+                 mock.patch("subprocess.run", return_value=mock.Mock(returncode=0, stdout="", stderr="")) as m_sw:
+                handler = mock.Mock(spec=ai_router.RouterHandler)
+                ok, err = ai_router.RouterHandler.ensure_requested_model(handler, cfg, json.dumps({"model": "gemma4"}).encode())
+                self.assertTrue(ok, err)
+                self.assertTrue(any("gemma4" in str(c) and "--no-ide-sync" in str(c) for c in m_sw.call_args_list))
+        finally:
+            srv.shutdown(); srv.server_close()
+
+    def test_06_log_rotation_and_index(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            cfg = ai_config.load_config()
+            cfg["logging"].update({"enabled": True, "log_dir": tmp, "max_file_mb": 4})
+            resp = b'data: {"timings":{"predicted_per_second":150.0,"prompt_per_second":2000.0,"cache_n":100,"prompt_n":50,"predicted_n":75,"predicted_ms":500.0,"prompt_ms":25.0}}\n'
+            ai_router.write_log(cfg, cfg["ports"]["llamacpp"], "POST", "/v1/chat/completions", b'{"model":"gemma4"}', 200, resp, 0.6)
+            with open(os.path.join(tmp, "ai_logs_index.json"), encoding="utf-8") as jf: idx = json.load(jf)
+            self.assertEqual(len(idx["files"]), 1)
+            rec = next(iter(idx["files"].values()))
+            self.assertEqual(rec["tg_tok_s"]["avg"], 150.0)
+
+if __name__ == "__main__":
+    unittest.main(verbosity=2)
