@@ -63,3 +63,9 @@ python3 tests/test_release_suite.py # Run 21/21 automated verification tests
 ## License
 
 Released under the [MIT License](LICENSE).
+
+### What's New in v1.7 (Performance & I/O Tuning)
+- **Parallel NUMA Preloader & `mincore` Residency Skip:** Multi-threaded shard preloading (`preload_workers`) with `POSIX_FADV_WILLNEED` + `POSIX_FADV_SEQUENTIAL` and instant skip when pages are already cached.
+- **Smart NUMA Page-Cache Eviction:** Automatically drops stale GGUF shards (`POSIX_FADV_DONTNEED`) on switch when local NUMA node memory is tight.
+- **Per-Profile KV-Cache Overrides & `tmpfs` Slot Snapshots:** Profile-level `kv_type` / `cache_ram_mb` / `flash_attn` overrides plus configurable `slot_cache_dir` (e.g., `/tmp/ai-slot-cache`).
+- **High-Throughput CPU Embeddings & Draft-Model Hooks:** Continuous batching (`-b 2048 -ub 2048 -np 4`) for the background embedding worker and optional `-md` / `--draft-max` speculative decoding per profile.

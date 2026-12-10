@@ -78,11 +78,13 @@ def start_embedding_service(cfg):
     emb = cfg.get("embeddings", {})
     svc_emb = cfg["services"].get("embedding", "ai-embedding")
     port_emb = cfg["ports"].get("embedding", 8082)
-    threads = int(emb.get("threads", 4))
+    threads = int(emb.get("threads", 8))
     ctx = int(emb.get("context_size", 8192))
+    ubatch = int(emb.get("batch_size", 2048))
+    slots = int(emb.get("parallel_slots", 4))
     numa, numa_info = build_bg_numa_prefix(cfg)
     user = os.environ.get("SUDO_USER") or os.environ.get("USER") or "florian-knobel"
-    unit = f"[Unit]\nDescription=Local AI CPU Embedding Worker\nAfter=network.target local-fs.target\n\n[Service]\nType=simple\nUser={user}\nExecStart={numa}{cfg["paths"]["llama_bin"]} -m {model_path} --host 127.0.0.1 --port {port_emb} --embedding --pooling mean -ngl 0 -c {ctx} -t {threads}\nRestart=on-failure\nRestartSec=5\n\n[Install]\nWantedBy=multi-user.target\n"
+    unit = f"[Unit]\nDescription=Local AI CPU Embedding Worker\nAfter=network.target local-fs.target\n\n[Service]\nType=simple\nUser={user}\nExecStart={numa}{cfg["paths"]["llama_bin"]} -m {model_path} --host 127.0.0.1 --port {port_emb} --embedding --pooling mean --cont-batching -np {slots} -b {ubatch} -ub {ubatch} -ngl 0 -c {ctx} -t {threads}\nRestart=on-failure\nRestartSec=5\n\n[Install]\nWantedBy=multi-user.target\n"
     subprocess.run(["sudo", "tee", f"/etc/systemd/system/{svc_emb}.service"], input=unit, text=True, stdout=subprocess.DEVNULL, check=True)
     subprocess.run(["sudo", "systemctl", "daemon-reload"], check=True)
     subprocess.run(["sudo", "systemctl", "start", svc_emb], check=True)
@@ -100,19 +102,61 @@ def build_numa_prefix(cfg, files):
         return f"/usr/bin/numactl --cpunodebind={node} --preferred={node} ", f"preferred={node} ({needed_mb}MB > {tot_mb}MB)"
     return f"/usr/bin/numactl --cpunodebind={node} --membind={node} ", f"membind={node} ({needed_mb}MB <= {tot_mb or '?'}MB)"
 
+def get_slot_cache_dir(cfg):
+    """Return configured KV-cache slot directory (supports tmpfs override via automation.slot_cache_dir)."""
+    custom = (cfg.get("automation", {}).get("slot_cache_dir") or "").strip()
+    return custom if custom else cfg["paths"]["cache_dir"]
+
+def evict_numa_cache(cfg, files):
+    """Advise kernel to drop stale GGUF shards from page cache via POSIX_FADV_DONTNEED."""
+    if not files or not cfg.get("hardware", {}).get("numa_evict_on_switch", True): return 0
+    dontneed = getattr(os, "POSIX_FADV_DONTNEED", 4)
+    freed = 0
+    for path in files:
+        if not os.path.exists(path): continue
+        try:
+            sz = os.path.getsize(path)
+            fd = os.open(path, os.O_RDONLY)
+            try: os.posix_fadvise(fd, 0, sz, dontneed)
+            finally: os.close(fd)
+            freed += sz
+        except Exception:
+            pass
+    return round(freed / (1024 ** 3), 2)
+
 def preload_numa_cache(cfg, files, background=False):
-    """Advise kernel to load GGUF shards into page cache (bound to target NUMA node if active)."""
+    """Parallel NUMA-bound page-cache preloader with mincore residency skip."""
     hw = cfg.get("hardware", {})
     if not files or not hw.get("numa_preload_enabled", True): return 0
     numa_on = is_numa_active(cfg)
     node = int(hw.get("numa_node", 0))
+    workers = max(1, min(8, int(hw.get("preload_workers", 4))))
     tot_mb, _ = get_numa_node_mem_mb(node) if numa_on else (None, None)
-    total_bytes = sum(os.path.getsize(f) for f in files if os.path.exists(f))
-    if tot_mb and (total_bytes // (1024 * 1024)) > int(tot_mb * 0.85): return 0
-    py_code = ("import os,sys;[(os.posix_fadvise(fd,0,0,getattr(os,'POSIX_FADV_WILLNEED',3)),"
-               "[None for _ in iter(lambda:os.read(fd,8388608),b'')],os.close(fd)) "
-               "for p in sys.argv[1:] if os.path.exists(p) for fd in [os.open(p,os.O_RDONLY)]]")
-    cmd = (["/usr/bin/numactl", f"--cpunodebind={node}", f"--membind={node}"] if numa_on else []) + ["python3", "-c", py_code, *files]
+    existing = [f for f in files if os.path.exists(f)]
+    total_bytes = sum(os.path.getsize(f) for f in existing)
+    if not total_bytes or (tot_mb and (total_bytes // (1024 * 1024)) > int(tot_mb * 0.85)): return 0
+    py_code = (
+        "import os,sys,mmap,ctypes,concurrent.futures as cf;"
+        "libc=ctypes.CDLL('libc.so.6',use_errno=True);pg=os.sysconf('SC_PAGE_SIZE')\n"
+        "def cached(p,sz):\n"
+        " try:\n"
+        "  n=(sz+pg-1)//pg;fd=os.open(p,os.O_RDONLY);mm=mmap.mmap(fd,sz,access=mmap.ACCESS_READ);os.close(fd)\n"
+        "  buf=(ctypes.c_ubyte*n)();r=libc.mincore(ctypes.c_void_p(ctypes.addressof(ctypes.c_char.from_buffer(mm))),sz,buf)\n"
+        "  res=sum(b&1 for b in buf)/max(1,n) if r==0 else 0.0;mm.close();return res>=0.95\n"
+        " except Exception: return False\n"
+        "def warm(p):\n"
+        " if not os.path.exists(p): return\n"
+        " sz=os.path.getsize(p)\n"
+        " if sz==0 or cached(p,sz): return\n"
+        " fd=os.open(p,os.O_RDONLY)\n"
+        " try:\n"
+        "  os.posix_fadvise(fd,0,0,getattr(os,'POSIX_FADV_WILLNEED',3))\n"
+        "  os.posix_fadvise(fd,0,0,getattr(os,'POSIX_FADV_SEQUENTIAL',2))\n"
+        "  while os.read(fd,16777216): pass\n"
+        " finally: os.close(fd)\n"
+        "with cf.ThreadPoolExecutor(max_workers=int(sys.argv[1])) as ex: list(ex.map(warm,sys.argv[2:]))"
+    )
+    cmd = (["/usr/bin/numactl", f"--cpunodebind={node}", f"--membind={node}"] if numa_on else []) + ["python3", "-c", py_code, str(workers), *existing]
     if background: subprocess.Popen(cmd, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, start_new_session=True)
     else: subprocess.run(cmd, check=False)
     return round(total_bytes / (1024 ** 3), 2)
@@ -133,7 +177,7 @@ def get_running_llamacpp_profile(cfg):
 
 def prune_slot_cache(cfg):
     """Evict oldest .bin slot snapshots when cache_dir exceeds slot_cache_max_gb."""
-    cdir = cfg["paths"]["cache_dir"]
+    cdir = get_slot_cache_dir(cfg)
     max_bytes = int(cfg.get("automation", {}).get("slot_cache_max_gb", 32)) * (1024 ** 3)
     if not os.path.isdir(cdir) or max_bytes <= 0: return
     bins = sorted(glob.glob(os.path.join(cdir, "*.bin")), key=os.path.getmtime)
@@ -152,7 +196,7 @@ def save_slot_cache(cfg):
     if not cfg.get("automation", {}).get("slot_cache_enabled", True): return False
     active_id = get_running_llamacpp_profile(cfg)
     if not active_id: return False
-    os.makedirs(cfg["paths"]["cache_dir"], exist_ok=True)
+    os.makedirs(get_slot_cache_dir(cfg), exist_ok=True)
     port = cfg["ports"]["llamacpp"]
     payload = json.dumps({"filename": f"{active_id}.bin"}).encode("utf-8")
     try:
@@ -167,7 +211,7 @@ def save_slot_cache(cfg):
 def restore_slot_cache_async(cfg, profile_id, model_files):
     """Spawn detached helper to restore slot 0 KV-cache once llama-server becomes healthy."""
     if not cfg.get("automation", {}).get("slot_cache_enabled", True): return
-    slot_file = os.path.join(cfg["paths"]["cache_dir"], f"{profile_id}.bin")
+    slot_file = os.path.join(get_slot_cache_dir(cfg), f"{profile_id}.bin")
     if not os.path.exists(slot_file): return
     newest_model = max((os.path.getmtime(f) for f in model_files if os.path.exists(f)), default=0)
     if os.path.getmtime(slot_file) < newest_model: return
@@ -256,11 +300,14 @@ def main():
         print(f"[BLOCKED] {msg}"); notify("AI-Switcher VRAM Guard", msg, "critical"); sys.exit(2)
     print(f"[INFO] {msg}")
 
+    prev_id = get_running_llamacpp_profile(cfg)
+    prev_files = resolve_model_files(cfg, profiles[prev_id]) if (prev_id and prev_id in profiles and prev_id != prof["id"]) else []
     if save_slot_cache(cfg): print("[CACHE] Saved active KV-cache slot snapshot before switch.")
     subprocess.run(["sudo", "systemctl", "stop", svc_llama, svc_strata], stderr=subprocess.DEVNULL)
     apply_gpu_hook(cfg, "active")
 
     if prof.get("engine") == "strata":
+        if prev_files: evict_numa_cache(cfg, prev_files)
         print(f"Starting {prof['desc']}...")
         subprocess.run(["sudo", "systemctl", "start", svc_strata], check=True)
         time.sleep(3)
@@ -269,11 +316,28 @@ def main():
         files = resolve_model_files(cfg, prof)
         if not files: print(f"Model not found for pattern: {prof.get('pattern', '')}"); sys.exit(1)
         hw = cfg["hardware"]
+        if prev_files and is_numa_active(cfg):
+            _, free_mb = get_numa_node_mem_mb(int(hw.get("numa_node", 0)))
+            need_mb = (sum(os.path.getsize(f) for f in files if os.path.exists(f)) // (1024 * 1024)) + 4096
+            if free_mb is not None and free_mb < need_mb:
+                evict_gb = evict_numa_cache(cfg, prev_files)
+                if evict_gb: print(f"[NUMA] Evicted {evict_gb:.2f} GB stale page cache on node {hw.get('numa_node', 0)}.")
         numa, numa_info = build_numa_prefix(cfg, files)
-        preload_numa_cache(cfg, files, background=True)
-        fa = "-fa on " if hw.get("flash_attn", True) else ""
+        kv_type = prof.get("kv_type") or hw["kv_type"]
+        cache_ram = prof.get("cache_ram_mb") or hw["cache_ram_mb"]
+        use_fa = prof.get("flash_attn") if prof.get("flash_attn") is not None else hw.get("flash_attn", True)
+        fa = "-fa on " if use_fa else ""
+        draft_arg = ""
+        if prof.get("draft_pattern"):
+            dfiles = resolve_model_files(cfg, {"pattern": prof["draft_pattern"]})
+            if dfiles:
+                d_ngl = int(prof.get("draft_ngl", 99))
+                d_max = int(prof.get("draft_max", 8))
+                draft_arg = f"-md {dfiles[0]} -ngld {d_ngl} --draft-max {d_max} "
+        slot_dir = get_slot_cache_dir(cfg)
+        os.makedirs(slot_dir, exist_ok=True)
         user = os.environ.get("SUDO_USER") or os.environ.get("USER") or "florian-knobel"
-        unit = f"[Unit]\nDescription=Local AI Server - {prof['desc']}\nAfter=network.target local-fs.target\nConflicts={svc_strata}.service\n\n[Service]\nType=simple\nUser={user}\nEnvironment=\"GGML_CUDA_ENABLE_UNIFIED_MEMORY=0\"\nExecStart={numa}{cfg['paths']['llama_bin']} -m {files[0]} --host 127.0.0.1 --port {cfg['ports']['llamacpp']} --jinja -np 1 -ngl 99 --load-mode none --lazy-mode off {fa}--cache-type-k {hw['kv_type']} --cache-type-v {hw['kv_type']} --cache-ram {hw['cache_ram_mb']} --cache-reuse 256 -t {hw['threads']} --slot-save-path {cfg['paths']['cache_dir']} {prof.get('flags', '')}\nRestart=on-failure\nRestartSec=5\n\n[Install]\nWantedBy=multi-user.target\n"
+        unit = f"[Unit]\nDescription=Local AI Server - {prof['desc']}\nAfter=network.target local-fs.target\nConflicts={svc_strata}.service\n\n[Service]\nType=simple\nUser={user}\nEnvironment=\"GGML_CUDA_ENABLE_UNIFIED_MEMORY=0\"\nExecStart={numa}{cfg['paths']['llama_bin']} -m {files[0]} --host 127.0.0.1 --port {cfg['ports']['llamacpp']} --jinja -np 1 -ngl 99 --load-mode none --lazy-mode off {fa}{draft_arg}--cache-type-k {kv_type} --cache-type-v {kv_type} --cache-ram {cache_ram} --cache-reuse 256 -t {hw['threads']} --slot-save-path {slot_dir} {prof.get('flags', '')}\nRestart=on-failure\nRestartSec=5\n\n[Install]\nWantedBy=multi-user.target\n"
         subprocess.run(["sudo", "tee", f"/etc/systemd/system/{svc_llama}.service"], input=unit, text=True, stdout=subprocess.DEVNULL, check=True)
         subprocess.run(["sudo", "systemctl", "daemon-reload"], check=True)
         subprocess.run(["sudo", "systemctl", "start", svc_llama], check=True)

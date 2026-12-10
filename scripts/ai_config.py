@@ -84,7 +84,7 @@ def _build_default_config():
     topo = detect_hardware_topology()
     rec_cache_ram = min(16384, max(2048, topo["total_ram_mb"] // 8))
     return {
-        "version": "1.5",
+        "version": "1.7",
         "paths": {
             "base_dir": "/mnt/programme/Local_Ai/Basic_Config",
             "model_dir": "/mnt/programme/Local_Ai/models",
@@ -102,6 +102,8 @@ def _build_default_config():
             "numa_node": topo["gpu_numa_node"],
             "bg_numa_node": topo["bg_numa_node"],
             "numa_preload_enabled": topo["is_multi_numa"],
+            "preload_workers": 4,
+            "numa_evict_on_switch": True,
             "threads": topo["recommended_threads"],
             "cache_ram_mb": rec_cache_ram,
             "kv_type": "q8_0",
@@ -125,9 +127,10 @@ def _build_default_config():
             "fast_profile": "qwen4-strata",
             "deep_profile": "gemma4-31b",
             "slot_cache_enabled": True,
+            "slot_cache_dir": "",
             "slot_cache_max_gb": 32,
         },
-        "embeddings": {"enabled": True, "auto_start": True, "model_pattern": "*embed*.gguf", "threads": min(8, max(2, topo["recommended_threads"] // 2)), "context_size": 8192},
+        "embeddings": {"enabled": True, "auto_start": True, "model_pattern": "*embed*.gguf", "threads": min(16, max(4, topo["recommended_threads"])), "context_size": 8192, "batch_size": 2048, "parallel_slots": 4},
         "whisper": {"enabled": False, "bin_path": "/mnt/programme/Local_Ai/whisper.cpp/build/bin/whisper-cli", "model_path": "/mnt/programme/Local_Ai/models/ggml-base.bin", "threads": 4},
         "ide": {"auto_sync": True},
         "logging": {"enabled": False, "log_dir": os.path.expanduser("~/ai-logs"), "max_file_mb": 4},

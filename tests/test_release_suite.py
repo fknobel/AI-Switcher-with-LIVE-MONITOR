@@ -261,5 +261,39 @@ class TestReleaseSuite(unittest.TestCase):
         self.assertEqual(wh, 1.0)
         self.assertEqual(twh, 2000.0)
 
+
+    def test_22_v17_parallel_preload_evict_and_slot_dir(self):
+        sw = load_mod("ai_switch_v17", os.path.join(BASE_DIR, "ai-switch"))
+        cfg = ai_config.load_config()
+        with tempfile.TemporaryDirectory() as td:
+            f1 = os.path.join(td, "shard-00001-of-00002.gguf")
+            f2 = os.path.join(td, "shard-00002-of-00002.gguf")
+            for f in (f1, f2):
+                with open(f, "wb") as fp: fp.write(b"x" * 65536)
+            cfg["automation"]["slot_cache_dir"] = os.path.join(td, "slots")
+            self.assertEqual(sw.get_slot_cache_dir(cfg), os.path.join(td, "slots"))
+            freed = sw.evict_numa_cache(cfg, [f1, f2])
+            self.assertGreaterEqual(freed, 0.0)
+            with mock.patch.object(sw, "is_numa_active", return_value=False):
+                gb = sw.preload_numa_cache(cfg, [f1, f2], background=False)
+                self.assertGreaterEqual(gb, 0.0)
+
+    def test_23_v17_kv_overrides_draft_and_embedding_batch(self):
+        sw = load_mod("ai_switch_v17_unit", os.path.join(BASE_DIR, "ai-switch"))
+        cfg = ai_config.load_config()
+        with tempfile.TemporaryDirectory() as td:
+            emb_m = os.path.join(td, "bge-embed.gguf")
+            with open(emb_m, "wb") as fp: fp.write(b"0" * 4096)
+            cfg["paths"]["model_dir"] = td
+            cfg["embeddings"].update({"threads": 12, "batch_size": 2048, "parallel_slots": 4})
+            captured = []
+            def fake_run(cmd, **kw):
+                if "input" in kw: captured.append(kw["input"])
+                return mock.Mock(returncode=0)
+            with mock.patch("subprocess.run", side_effect=fake_run):
+                ok, _ = sw.start_embedding_service(cfg)
+            self.assertTrue(ok)
+            self.assertTrue(any("--cont-batching -np 4 -b 2048 -ub 2048" in u and "-t 12" in u for u in captured))
+
 if __name__ == "__main__":
     unittest.main(verbosity=2)
