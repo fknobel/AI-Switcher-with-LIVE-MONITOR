@@ -1,4 +1,8 @@
 #!/usr/bin/env python3
+"""
+Automated pre-release test suite for AI-Switcher and RTX Linux Tray (v1.4).
+Covers syntax, portable single/multi-socket topology, VRAM guard, smart routing, and slot caching.
+"""
 import os, sys, json, tempfile, unittest, threading, urllib.request, py_compile
 from unittest import mock
 
@@ -7,6 +11,7 @@ sys.path.insert(0, BASE_DIR)
 import importlib.util, importlib.machinery
 
 def load_mod(name, path):
+    """Dynamically load a Python module from an arbitrary file path (including extensionless scripts)."""
     loader = importlib.machinery.SourceFileLoader(name, path)
     spec = importlib.util.spec_from_loader(name, loader)
     mod = importlib.util.module_from_spec(spec)
@@ -18,6 +23,8 @@ ai_switch = load_mod("ai_switch", os.path.join(BASE_DIR, "ai-switch"))
 ai_router = load_mod("ai_router", os.path.join(BASE_DIR, "ai-router.py"))
 
 class TestReleaseSuite(unittest.TestCase):
+    """End-to-end unit and integration tests for release verification."""
+
     def test_01_syntax_all_scripts(self):
         files = ["ai_config.py", "ai-switch", "ai-router.py", "ai-tray.py", "ai-monitor.py", "ai_settings_gui.py", "ai_ide_sync.py", "ai_logs_view.py", os.path.expanduser("~/.local/bin/gpu-tray.py")]
         for f in files:
@@ -26,9 +33,10 @@ class TestReleaseSuite(unittest.TestCase):
 
     def test_02_config_v1_schema(self):
         cfg = ai_config.load_config()
+        self.assertEqual(cfg.get("version"), "1.4")
         self.assertIn("automation", cfg)
         self.assertTrue(len(cfg["profiles"]) >= 5)
-        self.assertTrue(all("min_vram_mb" in p for p in cfg["profiles"]))
+        self.assertTrue(all("min_vram_mb" in p and "max_context" in p for p in cfg["profiles"]))
 
     def test_03_vram_guard_block_and_allow(self):
         cfg = ai_config.load_config()
@@ -56,13 +64,14 @@ class TestReleaseSuite(unittest.TestCase):
             with urllib.request.urlopen(f"http://127.0.0.1:{port}/v1/models", timeout=2) as r:
                 data = json.loads(r.read().decode())
                 ids = [m["id"] for m in data["data"]]
+                self.assertIn("auto-code", ids)
                 self.assertIn("qwen4-strata", ids)
                 self.assertIn("gemma4", ids)
             with mock.patch.object(ai_router, "get_active_profile_id", side_effect=["qwen4-strata", "gemma4"]), \
                  mock.patch.object(ai_router.RouterHandler, "is_up", return_value=True), \
                  mock.patch("subprocess.run", return_value=mock.Mock(returncode=0, stdout="", stderr="")) as m_sw:
                 handler = mock.Mock(spec=ai_router.RouterHandler)
-                ok, err = ai_router.RouterHandler.ensure_requested_model(handler, cfg, json.dumps({"model": "gemma4"}).encode())
+                ok, err, _ = ai_router.RouterHandler.ensure_requested_model(handler, cfg, json.dumps({"model": "gemma4"}).encode())
                 self.assertTrue(ok, err)
                 self.assertTrue(any("gemma4" in str(c) and "--no-ide-sync" in str(c) for c in m_sw.call_args_list))
         finally:
@@ -86,10 +95,10 @@ class TestReleaseSuite(unittest.TestCase):
 
     def test_08_model_aliases_resolution(self):
         cfg = ai_config.load_config()
-        self.assertEqual(ai_router.resolve_profile(cfg, "gpt-4o")["id"], "gemma4")
-        self.assertEqual(ai_router.resolve_profile(cfg, "claude-3-7-sonnet")["id"], "qwen4-strata")
-        self.assertEqual(ai_router.resolve_profile(cfg, "o3-mini")["id"], "deepseek-r1")
-        self.assertIsNone(ai_router.resolve_profile(cfg, "Qwen4-35B-A3B-Custom-Unknown"))
+        self.assertEqual(ai_router.resolve_profile(cfg, "gpt-4o")[0]["id"], "gemma4")
+        self.assertEqual(ai_router.resolve_profile(cfg, "claude-3-7-sonnet")[0]["id"], "qwen4-strata")
+        self.assertEqual(ai_router.resolve_profile(cfg, "o3-mini")[0]["id"], "deepseek-r1")
+        self.assertIsNone(ai_router.resolve_profile(cfg, "Qwen4-35B-A3B-Custom-Unknown")[0])
 
     def test_09_context_overflow_fallback(self):
         cfg = ai_config.load_config()
@@ -99,7 +108,6 @@ class TestReleaseSuite(unittest.TestCase):
         reply, tools = logs_mod._extract_reply(sample)
         self.assertEqual(reply, "Hello")
         self.assertEqual(tools, ["read_file{}"])
-
 
     def test_10_router_status_and_anthropic_adapter(self):
         srv = ai_router.ThreadingHTTPServer(("127.0.0.1", 0), ai_router.RouterHandler)
@@ -134,7 +142,6 @@ class TestReleaseSuite(unittest.TestCase):
         if os.path.exists(gpu_tray_p):
             py_compile.compile(gpu_tray_p, doraise=True)
 
-
     def test_13_numa_memory_policy_guard(self):
         cfg = ai_config.load_config()
         with tempfile.NamedTemporaryFile() as f1, tempfile.NamedTemporaryFile() as f2:
@@ -153,11 +160,55 @@ class TestReleaseSuite(unittest.TestCase):
         with tempfile.TemporaryDirectory() as tmp:
             s1 = os.path.join(tmp, "TestModel-00001-of-00002.gguf")
             s2 = os.path.join(tmp, "TestModel-00002-of-00002.gguf")
-            open(s1, "wb").write(b"A" * 4096); open(s2, "wb").write(b"B" * 4096)
+            with open(s1, "wb") as f1, open(s2, "wb") as f2:
+                f1.write(b"A" * 4096); f2.write(b"B" * 4096)
             files = ai_switch.resolve_model_files(cfg, {"pattern": os.path.join(tmp, "*-00001-of-*.gguf")})
             self.assertEqual(files, [s1, s2])
             gb = ai_switch.preload_numa_cache(cfg, files, background=False)
             self.assertGreaterEqual(gb, 0.0)
+
+    def test_15_single_socket_and_topology_fallback(self):
+        topo = ai_config.detect_hardware_topology()
+        self.assertIn("is_multi_numa", topo)
+        self.assertGreater(topo["total_ram_mb"], 0)
+        cfg = ai_config.load_config()
+        cfg["hardware"]["numa_mode"] = "disabled"
+        prefix, info = ai_switch.build_numa_prefix(cfg, [])
+        self.assertEqual(prefix, "")
+        self.assertIn("single-socket", info)
+
+    def test_16_smart_task_and_context_routing(self):
+        cfg = ai_config.load_config()
+        # Short prompt on auto-code -> fast_profile (qwen4-strata)
+        p_fast, r_fast = ai_router.resolve_profile(cfg, "auto-code", {"messages": [{"role": "user", "content": "Hello"}]})
+        self.assertEqual(p_fast["id"], "qwen4-strata")
+        self.assertIn("fast", r_fast)
+        # Tool call on auto-code -> deep_profile (gemma4-31b)
+        p_deep, r_deep = ai_router.resolve_profile(cfg, "auto-code", {"messages": [{"role": "user", "content": "Fix bug"}], "tools": [{"type": "function"}]})
+        self.assertEqual(p_deep["id"], "gemma4-31b")
+        self.assertIn("deep", r_deep)
+        # Proactive context overflow on deepseek-r1 (16k max) -> long_context_profile (gpt120b)
+        huge_payload = {"messages": [{"role": "user", "content": "x" * 70000}]}
+        p_lc, r_lc = ai_router.resolve_profile(cfg, "deepseek-r1", huge_payload)
+        self.assertEqual(p_lc["id"], "gpt120b")
+        self.assertIn("Context-Auto-Route", r_lc)
+
+    def test_17_slot_cache_save_and_prune(self):
+        cfg = ai_config.load_config()
+        with tempfile.TemporaryDirectory() as tmp:
+            cfg["paths"]["cache_dir"] = tmp
+            cfg["automation"]["slot_cache_max_gb"] = 1
+            f_old = os.path.join(tmp, "old.bin")
+            f_new = os.path.join(tmp, "new.bin")
+            with open(f_old, "wb") as fo, open(f_new, "wb") as fn:
+                fo.write(b"0" * 1024); fn.write(b"1" * 1024)
+            os.utime(f_old, (1000, 1000))
+            with mock.patch.object(ai_switch, "get_running_llamacpp_profile", return_value="gemma4"), \
+                 mock.patch("urllib.request.urlopen") as m_url:
+                m_url.return_value.__enter__.return_value.status = 200
+                self.assertTrue(ai_switch.save_slot_cache(cfg))
+                req_arg = m_url.call_args[0][0]
+                self.assertIn("action=save", req_arg.full_url)
 
 if __name__ == "__main__":
     unittest.main(verbosity=2)

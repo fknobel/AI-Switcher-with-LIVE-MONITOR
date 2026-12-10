@@ -1,4 +1,8 @@
 #!/usr/bin/env python3
+"""
+Unified OpenAI/Anthropic local AI gateway with automatic model switching,
+proactive context-length routing, task-based routing, SSE telemetry, and auto-recovery.
+"""
 import http.server, socketserver, urllib.request, urllib.error, os, re, json, time, subprocess, threading
 from ai_config import load_config
 
@@ -8,22 +12,76 @@ LAST_ACTIVITY, ACTIVE_REQUESTS = time.time(), 0
 RE_STRATA = re.compile(r'prompt (\d+) tokens = (\d+) reused \+ (\d+) read in (\d+) ms \((\d+(?:\.\d+)?) tok/s\),\s*(\d+) generated in (\d+) ms \((\d+(?:\.\d+)?) tok/s\)')
 
 def notify_desktop(cfg, title, msg):
+    """Send non-blocking desktop notification if notifications are enabled."""
     if not cfg.get("automation", {}).get("notify_on_switch", True): return
     try: subprocess.Popen(["notify-send", "-a", "AI-Router", "-i", "dialog-information", title, msg], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, start_new_session=True)
     except Exception: pass
 
 def slugify(txt):
+    """Normalize arbitrary strings into filesystem-safe log identifiers."""
     return re.sub(r'[^a-zA-Z0-9._-]+', '-', (txt or "unknown").strip()).strip('-').lower()[:48] or "unknown"
 
-def resolve_profile(cfg, model_name):
-    if not model_name: return None
+def estimate_prompt_tokens(payload_obj):
+    """Estimate input token count from OpenAI chat payload (~3.5 chars per token)."""
+    try:
+        msgs = payload_obj.get("messages", [])
+        tools = payload_obj.get("tools", [])
+        raw_len = len(json.dumps(msgs, ensure_ascii=False)) + len(json.dumps(tools, ensure_ascii=False))
+        return int(raw_len / 3.5)
+    except Exception:
+        return 0
+
+def resolve_profile(cfg, model_name, payload_obj=None):
+    """
+    Resolve requested model string or alias to a concrete profile dict.
+    Supports 'auto'/'auto-code' task routing and proactive context-overflow routing.
+    """
+    if not model_name: return None, ""
     q = model_name.strip().lower()
-    for p in cfg.get("profiles", []):
-        aliases = [str(a).strip().lower() for a in p.get("aliases", [])]
-        if q in (p["id"].lower(), p["label"].lower(), p["desc"].lower(), *aliases): return p
-    return None
+    auto = cfg.get("automation", {})
+    profiles = cfg.get("profiles", [])
+    by_id = {p["id"].lower(): p for p in profiles}
+    reason = ""
+    target = None
+
+    # 1. Virtual smart-routing aliases ('auto', 'auto-code')
+    if q in ("auto", "auto-code") and auto.get("smart_task_routing", True):
+        est_tok = estimate_prompt_tokens(payload_obj or {})
+        has_tools = bool((payload_obj or {}).get("tools"))
+        has_reasoning = bool((payload_obj or {}).get("reasoning_effort"))
+        last_txt = ""
+        for m in reversed((payload_obj or {}).get("messages", [])):
+            if m.get("role") == "user":
+                last_txt = str(m.get("content", "")).lower()[:1000]
+                break
+        is_deep = has_tools or has_reasoning or est_tok > 6000 or any(k in last_txt for k in ("architect", "refactor", "debug", "analyze", "step by step", "plan"))
+        chosen_id = auto.get("deep_profile" if is_deep else "fast_profile", "qwen4-strata").lower()
+        target = by_id.get(chosen_id)
+        reason = f"Smart-Route ({'deep' if is_deep else 'fast'})"
+
+    # 2. Direct profile ID, label, description, or alias lookup
+    if not target:
+        for p in profiles:
+            aliases = [str(a).strip().lower() for a in p.get("aliases", [])]
+            if q in (p["id"].lower(), p["label"].lower(), p["desc"].lower(), *aliases):
+                target = p
+                break
+
+    # 3. Proactive context-length routing if prompt exceeds profile max_context
+    if target and payload_obj and auto.get("auto_route_context_enabled", True):
+        est_tok = estimate_prompt_tokens(payload_obj)
+        max_ctx = int(target.get("max_context", 32768))
+        if est_tok > int(max_ctx * 0.90):
+            lc_id = auto.get("long_context_profile", "").lower()
+            lc_prof = by_id.get(lc_id)
+            if lc_prof and lc_prof["id"] != target["id"] and int(lc_prof.get("max_context", 32768)) > max_ctx:
+                target = lc_prof
+                reason = f"Context-Auto-Route (~{est_tok} tok > {max_ctx})"
+
+    return target, reason
 
 def get_active_profile_id(cfg):
+    """Query systemd to identify which profile ID is currently running."""
     for eng_key, svc_key in (("strata", "strata"), ("llamacpp", "llamacpp")):
         svc = cfg["services"][svc_key]
         try:
@@ -36,6 +94,7 @@ def get_active_profile_id(cfg):
     return None
 
 def detect_engine_model(cfg, target_port, req_body):
+    """Determine backend engine name and normalized model slug for JSONL logging."""
     engine = "strata" if target_port == cfg["ports"]["strata"] else "llamacpp"
     model = get_active_profile_id(cfg) or ""
     if not model and req_body:
@@ -46,6 +105,7 @@ def detect_engine_model(cfg, target_port, req_body):
     return engine, slugify(model or ("qwen4-35xl" if engine == "strata" else "model"))
 
 def extract_telemetry(cfg, target_port, resp_bytes):
+    """Parse token counts and tokens/sec speeds from Strata logs or llama.cpp SSE/JSON responses."""
     slog = cfg["paths"]["strata_log"]
     if target_port == cfg["ports"]["strata"] and os.path.exists(slog):
         try:
@@ -74,6 +134,7 @@ def extract_telemetry(cfg, target_port, resp_bytes):
     return None
 
 def update_index(log_dir, filename, log_path, engine, model, ts, tele):
+    """Update aggregated token and token-weighted speed statistics in ai_logs_index.json."""
     idx_path = os.path.join(log_dir, "ai_logs_index.json")
     try: idx = json.load(open(idx_path, "r", encoding="utf-8")) if os.path.exists(idx_path) else {"version": "1.0", "files": {}}
     except Exception: idx = {"version": "1.0", "files": {}}
@@ -101,6 +162,7 @@ def update_index(log_dir, filename, log_path, engine, model, ts, tele):
     os.replace(idx_path + ".tmp", idx_path)
 
 def write_log(cfg, target_port, method, path, req_body, status, resp_bytes, duration_s):
+    """Append request/response telemetry to size-rotated JSONL log files."""
     with LOG_LOCK:
         try:
             log_dir, max_bytes = cfg["logging"]["log_dir"], int(cfg["logging"].get("max_file_mb", 4)) * 1024 * 1024
@@ -121,6 +183,7 @@ def write_log(cfg, target_port, method, path, req_body, status, resp_bytes, dura
         except Exception: pass
 
 def translate_anthropic_to_openai(body):
+    """Translate Anthropic /v1/messages JSON payload into OpenAI /v1/chat/completions format."""
     try:
         data = json.loads(body.decode("utf-8"))
         msgs = []
@@ -129,18 +192,18 @@ def translate_anthropic_to_openai(body):
             if sys_txt: msgs.append({"role": "system", "content": sys_txt})
         for m in data.get("messages", []):
             c = m.get("content", "")
-            if isinstance(c, list):
-                c = "\n".join(b.get("text", json.dumps(b)) for b in c if isinstance(b, dict))
+            if isinstance(c, list): c = "\n".join(b.get("text", json.dumps(b)) for b in c if isinstance(b, dict))
             msgs.append({"role": m.get("role", "user"), "content": c})
         oai = {"model": data.get("model", ""), "messages": msgs, "stream": bool(data.get("stream", False))}
-        if "temperature" in data: oai["temperature"] = data["temperature"]
-        if "max_tokens" in data: oai["max_tokens"] = data["max_tokens"]
+        for k in ("temperature", "max_tokens"):
+            if k in data: oai[k] = data[k]
         if data.get("tools"):
             oai["tools"] = [{"type": "function", "function": {"name": t["name"], "description": t.get("description", ""), "parameters": t.get("input_schema", {})}} for t in data["tools"]]
         return json.dumps(oai).encode("utf-8")
     except Exception: return body
 
 def idle_watchdog():
+    """Background daemon that stops active models after idle_timeout_min of inactivity."""
     while True:
         time.sleep(30)
         cfg = load_config()
@@ -150,6 +213,7 @@ def idle_watchdog():
                 subprocess.run([os.path.join(cfg["paths"]["base_dir"], "ai-switch"), "off"], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
 
 class RouterHandler(http.server.BaseHTTPRequestHandler):
+    """HTTP request handler providing unified model endpoints, auto-switching, and streaming proxy."""
     def do_GET(self): self.forward("GET")
     def do_POST(self): self.forward("POST")
     def is_up(self, port):
@@ -157,24 +221,31 @@ class RouterHandler(http.server.BaseHTTPRequestHandler):
         except Exception: return False
 
     def ensure_requested_model(self, cfg, body, force_restart=False, reason=""):
-        if not body or not cfg.get("automation", {}).get("auto_switch_on_request", True): return True, ""
-        try: req_model = json.loads(body.decode("utf-8", errors="ignore")).get("model", "")
-        except Exception: return True, ""
-        target_prof = resolve_profile(cfg, req_model) or (resolve_profile(cfg, get_active_profile_id(cfg)) if force_restart else None)
-        if not target_prof: return True, ""
+        """Ensure the target profile is running, switching or restarting via ai-switch if needed."""
+        if not body or not cfg.get("automation", {}).get("auto_switch_on_request", True): return True, "", body
+        try: payload_obj = json.loads(body.decode("utf-8", errors="ignore"))
+        except Exception: return True, "", body
+        req_model = payload_obj.get("model", "")
+        target_prof, auto_reason = resolve_profile(cfg, req_model, payload_obj)
+        if not target_prof and force_restart:
+            target_prof, _ = resolve_profile(cfg, get_active_profile_id(cfg))
+        if not target_prof: return True, "", body
+        if req_model.strip().lower() in ("auto", "auto-code") or auto_reason:
+            payload_obj["model"] = target_prof["id"]
+            body = json.dumps(payload_obj).encode("utf-8")
+        eff_reason = reason or auto_reason
         with SWITCH_LOCK:
-            if not force_restart and get_active_profile_id(cfg) == target_prof["id"]: return True, ""
-            label = f"{target_prof['label']} ({reason})" if reason else target_prof["label"]
+            if not force_restart and get_active_profile_id(cfg) == target_prof["id"]: return True, "", body
+            label = f"{target_prof['label']} ({eff_reason})" if eff_reason else target_prof["label"]
             notify_desktop(cfg, "AI-Router Auto-Switch", f"Lade {label}...")
-            sw_bin = os.path.join(cfg["paths"]["base_dir"], "ai-switch")
-            res = subprocess.run([sw_bin, target_prof["id"], "--no-ide-sync"], capture_output=True, text=True)
-            if res.returncode != 0: return False, (res.stdout + res.stderr).strip() or "Auto-switch failed"
+            res = subprocess.run([os.path.join(cfg["paths"]["base_dir"], "ai-switch"), target_prof["id"], "--no-ide-sync"], capture_output=True, text=True)
+            if res.returncode != 0: return False, (res.stdout + res.stderr).strip() or "Auto-switch failed", body
             port = cfg["ports"]["strata" if target_prof.get("engine") == "strata" else "llamacpp"]
             deadline = time.time() + float(cfg.get("automation", {}).get("switch_timeout_sec", 90))
             while time.time() < deadline:
-                if self.is_up(port): return True, ""
+                if self.is_up(port): return True, "", body
                 time.sleep(0.5)
-            return False, f"Timeout waiting for {target_prof['id']} on port {port}"
+            return False, f"Timeout waiting for {target_prof['id']} on port {port}", body
 
     def forward(self, method):
         global LAST_ACTIVITY, ACTIVE_REQUESTS
@@ -186,6 +257,8 @@ class RouterHandler(http.server.BaseHTTPRequestHandler):
             self.end_headers(); self.wfile.write(payload); return
         if method == "GET" and path.rstrip("/") == "/v1/models":
             models = [{"id": p["id"], "object": "model", "owned_by": p.get("engine", "local"), "description": p.get("desc", "")} for p in cfg.get("profiles", [])]
+            if cfg.get("automation", {}).get("smart_task_routing", True):
+                models.insert(0, {"id": "auto-code", "object": "model", "owned_by": "ai-router", "description": "Smart Task & Context Auto-Router"})
             payload = json.dumps({"object": "list", "data": models}).encode("utf-8")
             self.send_response(200); self.send_header("Content-Type", "application/json"); self.send_header("Content-Length", str(len(payload)))
             self.end_headers(); self.wfile.write(payload); return
@@ -193,8 +266,7 @@ class RouterHandler(http.server.BaseHTTPRequestHandler):
         length = int(self.headers.get("Content-Length", 0))
         body = self.rfile.read(length) if length else None
         is_anthropic = (method == "POST" and path.rstrip("/") == "/v1/messages")
-        if is_anthropic and body:
-            body, path = translate_anthropic_to_openai(body), "/v1/chat/completions"
+        if is_anthropic and body: body, path = translate_anthropic_to_openai(body), "/v1/chat/completions"
         if method == "POST" and body:
             try:
                 rj = json.loads(body.decode("utf-8"))
@@ -202,7 +274,7 @@ class RouterHandler(http.server.BaseHTTPRequestHandler):
                     rj["stream_options"] = {"include_usage": True}
                     body = json.dumps(rj).encode("utf-8")
             except Exception: pass
-            ok, err_msg = self.ensure_requested_model(cfg, body)
+            ok, err_msg, body = self.ensure_requested_model(cfg, body)
             if not ok:
                 payload = json.dumps({"error": {"message": err_msg, "type": "vram_or_switch_error"}}).encode("utf-8")
                 self.send_response(503); self.send_header("Content-Type", "application/json"); self.end_headers(); self.wfile.write(payload); return
@@ -228,13 +300,13 @@ class RouterHandler(http.server.BaseHTTPRequestHandler):
                 err_txt = he.read().decode("utf-8", errors="ignore")
                 fb = cfg.get("automation", {}).get("fallback_profile", "")
                 if method == "POST" and fb and any(k in err_txt.lower() for k in ("context", "exceed", "too long", "max_tokens")):
-                    ok_fb, _ = self.ensure_requested_model(cfg, json.dumps({"model": fb}).encode(), reason="Context-Fallback")
+                    ok_fb, _, _ = self.ensure_requested_model(cfg, json.dumps({"model": fb}).encode(), reason="Context-Fallback")
                     if not ok_fb: raise
                     target_port = p_strata if (fb == "qwen4-strata" and self.is_up(p_strata)) else p_llama
                     resp_ctx = _send(target_port)
                 else: raise
             except urllib.error.URLError:
-                ok_rc, _ = self.ensure_requested_model(cfg, body, force_restart=True, reason="Auto-Recovery")
+                ok_rc, _, _ = self.ensure_requested_model(cfg, body, force_restart=True, reason="Auto-Recovery")
                 if not ok_rc: raise
                 resp_ctx = _send(target_port)
             with resp_ctx as resp:

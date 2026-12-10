@@ -1,15 +1,20 @@
 #!/usr/bin/env python3
-import sys, os, re, glob, subprocess, time
-
+"""
+Model Switcher, VRAM Pre-Flight Guard, NUMA Page-Cache Preloader, and KV-Cache Slot Manager.
+Supports both single-socket desktop hosts and multi-socket NUMA workstations.
+"""
+import sys, os, re, glob, json, shutil, subprocess, time, urllib.request
 sys.path.insert(0, "/mnt/programme/Local_Ai/Basic_Config")
 from ai_config import load_config
 from ai_ide_sync import sync_all_ides
 
 def notify(title, body, urgency="normal"):
+    """Send a non-blocking desktop notification via libnotify."""
     try: subprocess.run(["notify-send", "-u", urgency, "-i", "dialog-warning", title, body], stderr=subprocess.DEVNULL)
     except Exception: pass
 
 def apply_gpu_hook(cfg, state):
+    """Switch GPU power profile ('work' vs 'silent') via optional gpu-tray-helper."""
     auto = cfg.get("automation", {})
     helper = cfg.get("paths", {}).get("gpu_helper", "/usr/local/bin/gpu-tray-helper")
     if not auto.get("gpu_power_hook_enabled", True) or not os.path.exists(helper): return
@@ -17,6 +22,7 @@ def apply_gpu_hook(cfg, state):
     subprocess.run(["sudo", "-n", helper, prof], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
 
 def resolve_model_files(cfg, prof):
+    """Resolve single GGUF or all shards of a multi-part GGUF (*-00001-of-NNNNN.gguf)."""
     pat = prof.get("pattern", "")
     if not pat: return []
     matches = sorted(glob.glob(pat if os.path.isabs(pat) else os.path.join(cfg["paths"]["model_dir"], pat)))
@@ -24,28 +30,31 @@ def resolve_model_files(cfg, prof):
     first = matches[0]
     m = re.search(r'-00001-of-(\d+)\.gguf$', first)
     if m:
-        prefix = first[:m.start()]
-        shards = sorted(glob.glob(f"{prefix}-*-of-{m.group(1)}.gguf"))
+        shards = sorted(glob.glob(f"{first[:m.start()]}-*-of-{m.group(1)}.gguf"))
         return shards or [first]
     return [first]
 
+def is_numa_active(cfg):
+    """Determine if NUMA binding should be applied based on config and host capabilities."""
+    hw = cfg.get("hardware", {})
+    mode = hw.get("numa_mode", "auto")
+    if mode == "disabled" or not hw.get("numa_enabled", True): return False
+    return os.path.exists("/usr/bin/numactl") and os.path.isdir(f"/sys/devices/system/node/node{int(hw.get('numa_node', 0))}")
+
 def get_numa_node_mem_mb(node):
+    """Read MemTotal and MemFree in MiB for a specific NUMA node from sysfs."""
     p = f"/sys/devices/system/node/node{node}/meminfo"
     if not os.path.exists(p): return None, None
     try:
-        info = {}
-        with open(p, encoding="utf-8") as f:
-            for l in f:
-                parts = l.split()
-                if len(parts) >= 4: info[parts[2].rstrip(":")] = int(parts[3]) // 1024
+        info = {l.split()[2].rstrip(":"): int(l.split()[3]) // 1024 for l in open(p, encoding="utf-8") if len(l.split()) >= 4}
         return info.get("MemTotal"), info.get("MemFree")
-    except Exception:
-        return None, None
+    except Exception: return None, None
 
 def build_numa_prefix(cfg, files):
+    """Select strict --membind or OOM-safe --preferred on NUMA hosts, or empty on single-socket."""
+    if not is_numa_active(cfg): return "", "single-socket/disabled"
     hw = cfg.get("hardware", {})
-    if not hw.get("numa_enabled", True): return "", "disabled"
-    node = int(hw.get("numa_node", 1))
+    node = int(hw.get("numa_node", 0))
     tot_mb, _ = get_numa_node_mem_mb(node)
     model_mb = sum(os.path.getsize(f) for f in files if os.path.exists(f)) // (1024 * 1024)
     needed_mb = model_mb + int(hw.get("cache_ram_mb", 16384)) + 8192
@@ -54,38 +63,103 @@ def build_numa_prefix(cfg, files):
     return f"/usr/bin/numactl --cpunodebind={node} --membind={node} ", f"membind={node} ({needed_mb}MB <= {tot_mb or '?'}MB)"
 
 def preload_numa_cache(cfg, files, background=False):
+    """Advise kernel to load GGUF shards into page cache (bound to target NUMA node if active)."""
     hw = cfg.get("hardware", {})
     if not files or not hw.get("numa_preload_enabled", True): return 0
-    node = int(hw.get("numa_node", 1))
-    tot_mb, _ = get_numa_node_mem_mb(node)
+    numa_on = is_numa_active(cfg)
+    node = int(hw.get("numa_node", 0))
+    tot_mb, _ = get_numa_node_mem_mb(node) if numa_on else (None, None)
     total_bytes = sum(os.path.getsize(f) for f in files if os.path.exists(f))
     if tot_mb and (total_bytes // (1024 * 1024)) > int(tot_mb * 0.85): return 0
-    py_code = (
-        "import os,sys;"
-        "[ (os.posix_fadvise(fd,0,0,getattr(os,'POSIX_FADV_WILLNEED',3)),"
-        "[None for _ in iter(lambda:os.read(fd,8388608),b'')],os.close(fd)) "
-        "for p in sys.argv[1:] if os.path.exists(p) for fd in [os.open(p,os.O_RDONLY)] ]"
-    )
-    cmd = (["/usr/bin/numactl", f"--cpunodebind={node}", f"--membind={node}"] if hw.get("numa_enabled") and os.path.exists("/usr/bin/numactl") else []) + ["python3", "-c", py_code, *files]
-    if background:
-        subprocess.Popen(cmd, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, start_new_session=True)
-    else:
-        subprocess.run(cmd, check=False)
+    py_code = ("import os,sys;[(os.posix_fadvise(fd,0,0,getattr(os,'POSIX_FADV_WILLNEED',3)),"
+               "[None for _ in iter(lambda:os.read(fd,8388608),b'')],os.close(fd)) "
+               "for p in sys.argv[1:] if os.path.exists(p) for fd in [os.open(p,os.O_RDONLY)]]")
+    cmd = (["/usr/bin/numactl", f"--cpunodebind={node}", f"--membind={node}"] if numa_on else []) + ["python3", "-c", py_code, *files]
+    if background: subprocess.Popen(cmd, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, start_new_session=True)
+    else: subprocess.run(cmd, check=False)
     return round(total_bytes / (1024 ** 3), 2)
 
+def get_running_llamacpp_profile(cfg):
+    """Detect currently active llama.cpp profile ID from systemd unit description."""
+    svc = cfg["services"]["llamacpp"]
+    try:
+        if subprocess.check_output(["systemctl", "is-active", svc], text=True, stderr=subprocess.DEVNULL, timeout=1).strip() != "active":
+            return None
+        desc = subprocess.check_output(["systemctl", "show", "-p", "Description", "--value", svc], text=True, timeout=1).strip()
+        for p in cfg.get("profiles", []):
+            if p.get("engine") == "llamacpp" and (p["desc"] in desc or p["id"] in desc.lower()):
+                return p["id"]
+    except Exception:
+        pass
+    return None
+
+def prune_slot_cache(cfg):
+    """Evict oldest .bin slot snapshots when cache_dir exceeds slot_cache_max_gb."""
+    cdir = cfg["paths"]["cache_dir"]
+    max_bytes = int(cfg.get("automation", {}).get("slot_cache_max_gb", 32)) * (1024 ** 3)
+    if not os.path.isdir(cdir) or max_bytes <= 0: return
+    bins = sorted(glob.glob(os.path.join(cdir, "*.bin")), key=os.path.getmtime)
+    total = sum(os.path.getsize(f) for f in bins if os.path.exists(f))
+    while bins and total > max_bytes:
+        victim = bins.pop(0)
+        try:
+            sz = os.path.getsize(victim)
+            os.remove(victim)
+            total -= sz
+        except Exception:
+            break
+
+def save_slot_cache(cfg):
+    """Persist active llama.cpp slot 0 KV-cache to disk before stopping the service."""
+    if not cfg.get("automation", {}).get("slot_cache_enabled", True): return False
+    active_id = get_running_llamacpp_profile(cfg)
+    if not active_id: return False
+    os.makedirs(cfg["paths"]["cache_dir"], exist_ok=True)
+    port = cfg["ports"]["llamacpp"]
+    payload = json.dumps({"filename": f"{active_id}.bin"}).encode("utf-8")
+    try:
+        req = urllib.request.Request(f"http://127.0.0.1:{port}/slots/0?action=save", data=payload, headers={"Content-Type": "application/json"}, method="POST")
+        with urllib.request.urlopen(req, timeout=8) as r:
+            ok = (r.status == 200)
+        prune_slot_cache(cfg)
+        return ok
+    except Exception:
+        return False
+
+def restore_slot_cache_async(cfg, profile_id, model_files):
+    """Spawn detached helper to restore slot 0 KV-cache once llama-server becomes healthy."""
+    if not cfg.get("automation", {}).get("slot_cache_enabled", True): return
+    slot_file = os.path.join(cfg["paths"]["cache_dir"], f"{profile_id}.bin")
+    if not os.path.exists(slot_file): return
+    newest_model = max((os.path.getmtime(f) for f in model_files if os.path.exists(f)), default=0)
+    if os.path.getmtime(slot_file) < newest_model: return
+    port = cfg["ports"]["llamacpp"]
+    code = (
+        f"import time,json,urllib.request;"
+        f"url='http://127.0.0.1:{port}';"
+        f"[time.sleep(0.5) for _ in range(60) if not _check(url)] if False else None;"
+        f"ok=False\n"
+        f"for _ in range(60):\n"
+        f" try:\n"
+        f"  if urllib.request.urlopen(url+'/health',timeout=0.5).status==200: ok=True; break\n"
+        f" except Exception: time.sleep(0.5)\n"
+        f"if ok:\n"
+        f" try:\n"
+        f"  req=urllib.request.Request(url+'/slots/0?action=restore',data=json.dumps({{'filename':'{profile_id}.bin'}}).encode(),headers={{'Content-Type':'application/json'}},method='POST')\n"
+        f"  urllib.request.urlopen(req,timeout=15)\n"
+        f" except Exception: pass\n"
+    )
+    subprocess.Popen(["python3", "-c", code], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, start_new_session=True)
+
 def check_vram_guard(cfg, prof):
+    """Verify sufficient free GPU VRAM (ignoring replaceable AI servers) before loading a profile."""
     auto = cfg.get("automation", {})
     if not auto.get("vram_guard_enabled", True): return True, ""
     req_mb = int(prof.get("min_vram_mb", 14000)) + int(auto.get("vram_safety_margin_mb", 1024))
     try:
         total_mb = int(subprocess.check_output(["nvidia-smi", "--query-gpu=memory.total", "--format=csv,noheader,nounits"], text=True).strip().splitlines()[0])
         apps = subprocess.check_output(["nvidia-smi", "--query-compute-apps=process_name,used_memory", "--format=csv,noheader,nounits"], text=True).strip().splitlines()
-        external_mb = 0
-        for line in apps:
-            if "," not in line: continue
-            pname, mem = [x.strip() for x in line.split(",", 1)]
-            if not any(k in pname.lower() for k in ("llama-server", "strata")):
-                external_mb += int(float(mem))
+        external_mb = sum(int(float(l.split(",", 1)[1].strip())) for l in apps if "," in l and not any(k in l.split(",", 1)[0].lower() for k in ("llama-server", "strata")))
         avail_mb = total_mb - external_mb
         if avail_mb < req_mb:
             return False, f"VRAM Guard: {avail_mb} MiB free, {req_mb} MiB required (external apps use {external_mb} MiB)."
@@ -94,6 +168,7 @@ def check_vram_guard(cfg, prof):
         return True, f"VRAM Guard skipped ({e})"
 
 def main():
+    """CLI entrypoint for profile switching, page-cache preloading, and VRAM release."""
     cfg = load_config()
     args = [a for a in sys.argv[1:] if not a.startswith("--")]
     flags = {a for a in sys.argv[1:] if a.startswith("--")}
@@ -102,7 +177,7 @@ def main():
     svc_llama, svc_strata = cfg["services"]["llamacpp"], cfg["services"]["strata"]
 
     if not mode:
-        print("Usage: ai-switch <profile|preload|off> [--no-ide-sync]\n  off              -> Stop all AI servers\n  preload <id|all> -> Warm GGUF weights into NUMA Node RAM cache")
+        print("Usage: ai-switch <profile|preload|off> [--no-ide-sync]\n  off              -> Stop all AI servers\n  preload <id|all> -> Warm GGUF weights into RAM page cache")
         for p in cfg.get("profiles", []): print(f"  {p['id']:16s} -> {p['desc']}")
         sys.exit(0)
 
@@ -115,10 +190,11 @@ def main():
             if not files: continue
             t0 = time.perf_counter()
             gb = preload_numa_cache(cfg, files, background=False)
-            print(f"[NUMA] Preloaded {p['id']} ({gb:.2f} GB, {len(files)} file(s)) in {time.perf_counter()-t0:.2f}s")
+            print(f"[CACHE] Preloaded {p['id']} ({gb:.2f} GB, {len(files)} file(s)) in {time.perf_counter()-t0:.2f}s")
         sys.exit(0)
 
     if mode == "off":
+        if save_slot_cache(cfg): print("[CACHE] Saved active KV-cache slot snapshot.")
         subprocess.run(["sudo", "systemctl", "stop", svc_llama, svc_strata], stderr=subprocess.DEVNULL)
         apply_gpu_hook(cfg, "idle")
         print("[OK] All AI services stopped – full VRAM capacity freed!")
@@ -133,6 +209,7 @@ def main():
         print(f"[BLOCKED] {msg}"); notify("AI-Switcher VRAM Guard", msg, "critical"); sys.exit(2)
     print(f"[INFO] {msg}")
 
+    if save_slot_cache(cfg): print("[CACHE] Saved active KV-cache slot snapshot before switch.")
     subprocess.run(["sudo", "systemctl", "stop", svc_llama, svc_strata], stderr=subprocess.DEVNULL)
     apply_gpu_hook(cfg, "active")
 
@@ -153,6 +230,7 @@ def main():
         subprocess.run(["sudo", "tee", f"/etc/systemd/system/{svc_llama}.service"], input=unit, text=True, stdout=subprocess.DEVNULL, check=True)
         subprocess.run(["sudo", "systemctl", "daemon-reload"], check=True)
         subprocess.run(["sudo", "systemctl", "start", svc_llama], check=True)
+        restore_slot_cache_async(cfg, prof["id"], files)
         print(f"[OK] Activated: {prof['desc']} (Port {cfg['ports']['llamacpp']}, NUMA: {numa_info})")
 
     if "--no-ide-sync" not in flags and cfg.get("ide", {}).get("auto_sync", True):
