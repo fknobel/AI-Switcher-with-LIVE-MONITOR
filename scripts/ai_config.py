@@ -11,7 +11,15 @@ import copy
 import shutil
 import subprocess
 
-CONFIG_DIR = os.path.expanduser("~/.config/ai-switcher")
+import pwd as _pwd
+def _real_user_home():
+    su = os.environ.get("SUDO_USER", "").strip()
+    if su and su != "root":
+        try: return _pwd.getpwnam(su).pw_dir
+        except KeyError: pass
+    return os.path.expanduser("~")
+
+CONFIG_DIR = os.path.join(_real_user_home(), ".config", "ai-switcher")
 CONFIG_PATH = os.path.join(CONFIG_DIR, "config.json")
 LEGACY_TRAY_CONFIG = os.path.join(CONFIG_DIR, "tray_config.json")
 
@@ -133,7 +141,7 @@ def _build_default_config():
         "embeddings": {"enabled": True, "auto_start": True, "model_pattern": "*embed*.gguf", "threads": min(16, max(4, topo["recommended_threads"])), "context_size": 8192, "batch_size": 2048, "parallel_slots": 4},
         "whisper": {"enabled": False, "bin_path": "/mnt/programme/Local_Ai/whisper.cpp/build/bin/whisper-cli", "model_path": "/mnt/programme/Local_Ai/models/ggml-base.bin", "threads": 4},
         "ide": {"auto_sync": True},
-        "logging": {"enabled": False, "log_dir": os.path.expanduser("~/ai-logs"), "max_file_mb": 4},
+        "logging": {"enabled": False, "log_dir": os.path.join(_real_user_home(), "ai-logs"), "max_file_mb": 4},
         "profiles": [
             {"id": "qwen4-strata", "aliases": ["claude-3-7-sonnet", "claude-sonnet-4", "qwen-coder"], "label": "Qwen4 35B XL (Strata)", "badge": "35XL", "engine": "strata", "min_vram_mb": 18000, "max_context": 32768, "pattern": "", "desc": "Qwen4-35B-A3B UD-Q4_K_XL (Strata)", "flags": ""},
             {"id": "qwen4", "aliases": ["qwen4-fast"], "label": "Qwen4 35B XS (llama.cpp)", "badge": "35XS", "engine": "llamacpp", "min_vram_mb": 16500, "max_context": 131072, "pattern": "*Qwen4-35B-A3B-UD-IQ4_XS*-00001-of-*.gguf", "desc": "Qwen4-35B-A3B UD-IQ4_XS (145 Tok/s)", "flags": "-c 131072 --spec-type draft-mtp --spec-draft-ngl 99 --spec-draft-n-max 2 --temp 1.0 --top-p 0.95 --top-k 20 --min-p 0.0"},
