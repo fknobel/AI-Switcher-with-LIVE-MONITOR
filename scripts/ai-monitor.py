@@ -75,7 +75,7 @@ def parse_strata_session(slog):
 def get_llama_metrics(port):
     """Scrape cumulative token and timing counters from llama.cpp Prometheus /metrics."""
     try:
-        with urllib.request.urlopen(f"http://localhost:{port}/metrics", timeout=0.3) as r:
+        with urllib.request.urlopen(f"http://127.0.0.1:{port}/metrics", timeout=0.3) as r:
             txt = r.read().decode()
             g_tok = g_sec = p_tok = p_sec = 0.0
             for l in txt.splitlines():
@@ -88,19 +88,19 @@ def get_llama_metrics(port):
 
 def get_llama_kv_info(port):
     """Query llama.cpp /slots and /props to calculate active KV-cache utilization."""
-    slots = fetch_json(f"http://localhost:{port}/slots")
+    slots = fetch_json(f"http://127.0.0.1:{port}/slots")
     if not isinstance(slots, list) or not slots: return None
     used = sum(int(s.get("n_past", 0) or len(s.get("cache_tokens", []))) for s in slots)
     total = sum(int(s.get("n_ctx", 0)) for s in slots)
     active = sum(1 for s in slots if s.get("is_processing"))
     if total <= 0:
-        props = fetch_json(f"http://localhost:{port}/props") or {}
+        props = fetch_json(f"http://127.0.0.1:{port}/props") or {}
         total = int(props.get("default_generation_settings", {}).get("n_ctx", 0))
     pct = round((used / total) * 100, 1) if total > 0 else 0.0
     return {"used": used, "total": total, "pct": pct, "active_slots": active, "slots": len(slots)}
 
 def is_port_open(port):
-    try: urllib.request.urlopen(f"http://localhost:{port}/v1/models", timeout=0.3); return True
+    try: urllib.request.urlopen(f"http://127.0.0.1:{port}/v1/models", timeout=0.3); return True
     except Exception: return False
 
 if __name__ == "__main__":
@@ -115,10 +115,10 @@ if __name__ == "__main__":
             ).strip()
             parts = [x.strip() for x in gpu.split(",")]
             gpu_util, mem_mb, temp_c, watts = int(float(parts[0])), int(float(parts[1])), int(float(parts[2])), float(parts[3])
-            r_stat = fetch_json(f"http://localhost:{p_router}/v1/status")
+            r_stat = fetch_json(f"http://127.0.0.1:{p_router}/v1/status")
             emb_tag = " | Emb: ON" if (r_stat and r_stat.get("embedding_active")) else ""
             r_str = (f"Model: {r_stat.get('active_model') or 'none'} | Req: {r_stat.get('active_requests', 0)}{emb_tag}" if r_stat else "Router: offline")
-            print(f"=== AI LIVE-MONITOR v1.6 ({time.strftime('%H:%M:%S')}) [{r_str}] ===")
+            print(f"=== AI LIVE-MONITOR v1.7 ({time.strftime('%H:%M:%S')}) [{r_str}] ===")
             print(f"GPU: {gpu_util}% | VRAM: {mem_mb} MiB | {temp_c}°C | {watts:.0f}W | {get_numa_locality_status(cfg)}\n")
 
             if is_port_open(p_strata):
