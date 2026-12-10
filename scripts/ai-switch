@@ -46,9 +46,47 @@ def get_numa_node_mem_mb(node):
     p = f"/sys/devices/system/node/node{node}/meminfo"
     if not os.path.exists(p): return None, None
     try:
-        info = {l.split()[2].rstrip(":"): int(l.split()[3]) // 1024 for l in open(p, encoding="utf-8") if len(l.split()) >= 4}
+        with open(p, encoding="utf-8") as mf:
+            info = {l.split()[2].rstrip(":"): int(l.split()[3]) // 1024 for l in mf if len(l.split()) >= 4}
         return info.get("MemTotal"), info.get("MemFree")
     except Exception: return None, None
+
+def build_bg_numa_prefix(cfg):
+    """Bind background CPU services (embeddings/whisper) to bg_numa_node on multi-socket hosts."""
+    if not is_numa_active(cfg): return "", "single-socket/cpu"
+    hw = cfg.get("hardware", {})
+    node = int(hw.get("bg_numa_node", 0))
+    if not os.path.isdir(f"/sys/devices/system/node/node{node}"): return "", "single-socket/cpu"
+    return f"/usr/bin/numactl --cpunodebind={node} --membind={node} ", f"bg-membind={node}"
+
+def resolve_embedding_model(cfg):
+    """Locate an embedding GGUF model in model_dir using configured pattern or common fallbacks."""
+    emb = cfg.get("embeddings", {})
+    mdir = cfg["paths"]["model_dir"]
+    patterns = [emb.get("model_pattern", "*embed*.gguf"), "*bge*.gguf", "*e5*.gguf", "*minilm*.gguf"]
+    for pat in patterns:
+        if not pat: continue
+        matches = sorted(glob.glob(pat if os.path.isabs(pat) else os.path.join(mdir, pat)))
+        if matches: return matches[0]
+    return None
+
+def start_embedding_service(cfg):
+    """Start dedicated zero-VRAM CPU embedding worker (llama-server --embedding) on background node."""
+    model_path = resolve_embedding_model(cfg)
+    if not model_path:
+        return False, f"No embedding GGUF found in {cfg["paths"]["model_dir"]} (expected *embed*.gguf)"
+    emb = cfg.get("embeddings", {})
+    svc_emb = cfg["services"].get("embedding", "ai-embedding")
+    port_emb = cfg["ports"].get("embedding", 8082)
+    threads = int(emb.get("threads", 4))
+    ctx = int(emb.get("context_size", 8192))
+    numa, numa_info = build_bg_numa_prefix(cfg)
+    user = os.environ.get("SUDO_USER") or os.environ.get("USER") or "florian-knobel"
+    unit = f"[Unit]\nDescription=Local AI CPU Embedding Worker\nAfter=network.target local-fs.target\n\n[Service]\nType=simple\nUser={user}\nExecStart={numa}{cfg["paths"]["llama_bin"]} -m {model_path} --host 127.0.0.1 --port {port_emb} --embedding --pooling mean -ngl 0 -c {ctx} -t {threads}\nRestart=on-failure\nRestartSec=5\n\n[Install]\nWantedBy=multi-user.target\n"
+    subprocess.run(["sudo", "tee", f"/etc/systemd/system/{svc_emb}.service"], input=unit, text=True, stdout=subprocess.DEVNULL, check=True)
+    subprocess.run(["sudo", "systemctl", "daemon-reload"], check=True)
+    subprocess.run(["sudo", "systemctl", "start", svc_emb], check=True)
+    return True, f"Embedding worker started ({os.path.basename(model_path)}, Port {port_emb}, NUMA: {numa_info})"
 
 def build_numa_prefix(cfg, files):
     """Select strict --membind or OOM-safe --preferred on NUMA hosts, or empty on single-socket."""
@@ -175,9 +213,10 @@ def main():
     mode = args[0] if args else ""
     profiles = {p["id"]: p for p in cfg.get("profiles", [])}
     svc_llama, svc_strata = cfg["services"]["llamacpp"], cfg["services"]["strata"]
+    svc_emb = cfg["services"].get("embedding", "ai-embedding")
 
     if not mode:
-        print("Usage: ai-switch <profile|preload|off> [--no-ide-sync]\n  off              -> Stop all AI servers\n  preload <id|all> -> Warm GGUF weights into RAM page cache")
+        print("Usage: ai-switch <profile|preload|embed-on|embed-off|off> [--no-ide-sync]\n  off              -> Stop all AI servers\n  preload <id|all> -> Warm GGUF weights into RAM page cache")
         for p in cfg.get("profiles", []): print(f"  {p['id']:16s} -> {p['desc']}")
         sys.exit(0)
 
@@ -193,9 +232,17 @@ def main():
             print(f"[CACHE] Preloaded {p['id']} ({gb:.2f} GB, {len(files)} file(s)) in {time.perf_counter()-t0:.2f}s")
         sys.exit(0)
 
+    if mode == "embed-on":
+        ok, msg = start_embedding_service(cfg)
+        print(f"[{'OK' if ok else 'ERR'}] {msg}"); sys.exit(0 if ok else 1)
+
+    if mode == "embed-off":
+        subprocess.run(["sudo", "systemctl", "stop", svc_emb], stderr=subprocess.DEVNULL)
+        print("[OK] Embedding worker stopped."); sys.exit(0)
+
     if mode == "off":
         if save_slot_cache(cfg): print("[CACHE] Saved active KV-cache slot snapshot.")
-        subprocess.run(["sudo", "systemctl", "stop", svc_llama, svc_strata], stderr=subprocess.DEVNULL)
+        subprocess.run(["sudo", "systemctl", "stop", svc_llama, svc_strata, svc_emb], stderr=subprocess.DEVNULL)
         apply_gpu_hook(cfg, "idle")
         print("[OK] All AI services stopped – full VRAM capacity freed!")
         subprocess.run(["nvidia-smi", "--query-gpu=name,memory.used,memory.total", "--format=csv"])

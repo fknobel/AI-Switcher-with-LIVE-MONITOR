@@ -33,7 +33,7 @@ class TestReleaseSuite(unittest.TestCase):
 
     def test_02_config_v1_schema(self):
         cfg = ai_config.load_config()
-        self.assertEqual(cfg.get("version"), "1.4")
+        self.assertEqual(cfg.get("version"), "1.5")
         self.assertIn("automation", cfg)
         self.assertTrue(len(cfg["profiles"]) >= 5)
         self.assertTrue(all("min_vram_mb" in p and "max_context" in p for p in cfg["profiles"]))
@@ -209,6 +209,41 @@ class TestReleaseSuite(unittest.TestCase):
                 self.assertTrue(ai_switch.save_slot_cache(cfg))
                 req_arg = m_url.call_args[0][0]
                 self.assertIn("action=save", req_arg.full_url)
+
+    def test_18_background_embedding_numa_and_model_resolution(self):
+        cfg = ai_config.load_config()
+        cfg["hardware"]["numa_mode"] = "enabled"
+        cfg["hardware"]["bg_numa_node"] = 0
+        prefix, info = ai_switch.build_bg_numa_prefix(cfg)
+        self.assertIn("--membind=0", prefix)
+        self.assertIn("bg-membind=0", info)
+        cfg["hardware"]["numa_mode"] = "disabled"
+        prefix_ss, info_ss = ai_switch.build_bg_numa_prefix(cfg)
+        self.assertEqual(prefix_ss, "")
+        self.assertIn("single-socket", info_ss)
+        with tempfile.TemporaryDirectory() as tmp:
+            cfg["paths"]["model_dir"] = tmp
+            emb_file = os.path.join(tmp, "nomic-embed-text-v1.5.Q8_0.gguf")
+            with open(emb_file, "wb") as ef: ef.write(b"GGUF")
+            self.assertEqual(ai_switch.resolve_embedding_model(cfg), emb_file)
+
+    def test_19_router_embeddings_and_status_fields(self):
+        cfg = ai_config.load_config()
+        srv = ai_router.ThreadingHTTPServer(("127.0.0.1", 0), ai_router.RouterHandler)
+        port = srv.server_address[1]
+        threading.Thread(target=srv.serve_forever, daemon=True).start()
+        try:
+            with urllib.request.urlopen(f"http://127.0.0.1:{port}/v1/status", timeout=2) as r:
+                st = json.loads(r.read().decode())
+                self.assertIn("embedding_active", st)
+            handler = mock.Mock(spec=ai_router.RouterHandler)
+            handler.is_up.side_effect = [False, False, True]
+            with mock.patch("subprocess.run", return_value=mock.Mock(returncode=0, stdout="", stderr="")) as m_run:
+                ok, err = ai_router.RouterHandler.ensure_embedding_worker(handler, cfg)
+                self.assertTrue(ok, err)
+                self.assertTrue(any("embed-on" in str(c) for c in m_run.call_args_list))
+        finally:
+            srv.shutdown(); srv.server_close()
 
 if __name__ == "__main__":
     unittest.main(verbosity=2)

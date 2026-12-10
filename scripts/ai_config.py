@@ -84,7 +84,7 @@ def _build_default_config():
     topo = detect_hardware_topology()
     rec_cache_ram = min(16384, max(2048, topo["total_ram_mb"] // 8))
     return {
-        "version": "1.4",
+        "version": "1.5",
         "paths": {
             "base_dir": "/mnt/programme/Local_Ai/Basic_Config",
             "model_dir": "/mnt/programme/Local_Ai/models",
@@ -95,7 +95,7 @@ def _build_default_config():
             "gpu_helper": "/usr/local/bin/gpu-tray-helper",
         },
         "ports": {"router": 8085, "llamacpp": 8080, "strata": 8081, "embedding": 8082},
-        "services": {"llamacpp": "qwen4", "strata": "qwen4-strata", "router": "ai-router"},
+        "services": {"llamacpp": "qwen4", "strata": "qwen4-strata", "router": "ai-router", "embedding": "ai-embedding"},
         "hardware": {
             "numa_mode": "auto",
             "numa_enabled": topo["is_multi_numa"],
@@ -127,6 +127,8 @@ def _build_default_config():
             "slot_cache_enabled": True,
             "slot_cache_max_gb": 32,
         },
+        "embeddings": {"enabled": True, "auto_start": True, "model_pattern": "*embed*.gguf", "threads": min(8, max(2, topo["recommended_threads"] // 2)), "context_size": 8192},
+        "whisper": {"enabled": False, "bin_path": "/mnt/programme/Local_Ai/whisper.cpp/build/bin/whisper-cli", "model_path": "/mnt/programme/Local_Ai/models/ggml-base.bin", "threads": 4},
         "ide": {"auto_sync": True},
         "logging": {"enabled": False, "log_dir": os.path.expanduser("~/ai-logs"), "max_file_mb": 4},
         "profiles": [
@@ -168,8 +170,8 @@ def load_config():
             vmap = {x["id"]: x.get("min_vram_mb", 14000) for x in def_profs}
             amap = {x["id"]: x.get("aliases", []) for x in def_profs}
             cmap = {x["id"]: x.get("max_context", 32768) for x in def_profs}
-            changed = cfg.get("version") != "1.4"
-            cfg["version"] = "1.4"
+            changed = cfg.get("version") != "1.5"
+            cfg["version"] = "1.5"
             for pr in cfg.get("profiles", []):
                 if "min_vram_mb" not in pr:
                     pr["min_vram_mb"] = vmap.get(pr.get("id"), 14000)

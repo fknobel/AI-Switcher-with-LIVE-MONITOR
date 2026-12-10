@@ -247,12 +247,49 @@ class RouterHandler(http.server.BaseHTTPRequestHandler):
                 time.sleep(0.5)
             return False, f"Timeout waiting for {target_prof['id']} on port {port}", body
 
+    def ensure_embedding_worker(self, cfg):
+        """Ensure background CPU embedding server is running on ports.embedding (auto-starting if configured)."""
+        emb = cfg.get("embeddings", {})
+        if not emb.get("enabled", True): return False, "Embeddings disabled in config.json"
+        port = int(cfg["ports"].get("embedding", 8082))
+        if self.is_up(port): return True, ""
+        if not emb.get("auto_start", True): return False, "Embedding worker offline and auto_start disabled"
+        with SWITCH_LOCK:
+            if self.is_up(port): return True, ""
+            res = subprocess.run([os.path.join(cfg["paths"]["base_dir"], "ai-switch"), "embed-on", "--no-ide-sync"], capture_output=True, text=True)
+            if res.returncode != 0: return False, (res.stdout + res.stderr).strip() or "Failed to start embedding worker"
+            deadline = time.time() + 15.0
+            while time.time() < deadline:
+                if self.is_up(port): return True, ""
+                time.sleep(0.3)
+            return False, f"Timeout waiting for embedding worker on port {port}"
+
+    def handle_whisper_transcription(self, cfg, body):
+        """Transcribe uploaded audio bytes via local whisper.cpp binary on background CPU node."""
+        wh = cfg.get("whisper", {})
+        if not wh.get("enabled", False):
+            self.send_response(503); self.end_headers(); self.wfile.write(b'{"error":"Whisper disabled in config.json"}'); return
+        wbin, wmod = wh.get("bin_path", ""), wh.get("model_path", "")
+        if not (os.path.exists(wbin) and os.path.exists(wmod)):
+            self.send_response(503); self.end_headers(); self.wfile.write(b'{"error":"Whisper binary or model not found"}'); return
+        import tempfile
+        with tempfile.NamedTemporaryFile(suffix=".wav", delete=True) as tf:
+            tf.write(body or b""); tf.flush()
+            cmd = [wbin, "-m", wmod, "-f", tf.name, "-t", str(int(wh.get("threads", 4))), "-nt"]
+            if cfg.get("hardware", {}).get("numa_enabled") and os.path.exists("/usr/bin/numactl"):
+                bg = int(cfg["hardware"].get("bg_numa_node", 0))
+                cmd = ["/usr/bin/numactl", f"--cpunodebind={bg}", f"--membind={bg}"] + cmd
+            res = subprocess.run(cmd, capture_output=True, text=True, timeout=120)
+            out = json.dumps({"text": res.stdout.strip()}).encode("utf-8")
+            self.send_response(200); self.send_header("Content-Type", "application/json"); self.send_header("Content-Length", str(len(out)))
+            self.end_headers(); self.wfile.write(out)
+
     def forward(self, method):
         global LAST_ACTIVITY, ACTIVE_REQUESTS
         LAST_ACTIVITY = time.time()
         cfg, path = load_config(), self.path
         if method == "GET" and path.rstrip("/") == "/v1/status":
-            payload = json.dumps({"active_model": get_active_profile_id(cfg), "active_requests": ACTIVE_REQUESTS, "idle_sec": round(time.time() - LAST_ACTIVITY, 1)}).encode()
+            payload = json.dumps({"active_model": get_active_profile_id(cfg), "active_requests": ACTIVE_REQUESTS, "idle_sec": round(time.time() - LAST_ACTIVITY, 1), "embedding_active": self.is_up(int(cfg["ports"].get("embedding", 8082)))}).encode()
             self.send_response(200); self.send_header("Content-Type", "application/json"); self.send_header("Content-Length", str(len(payload)))
             self.end_headers(); self.wfile.write(payload); return
         if method == "GET" and path.rstrip("/") == "/v1/models":
@@ -265,6 +302,14 @@ class RouterHandler(http.server.BaseHTTPRequestHandler):
 
         length = int(self.headers.get("Content-Length", 0))
         body = self.rfile.read(length) if length else None
+        if method == "POST" and path.rstrip("/") == "/v1/audio/transcriptions":
+            self.handle_whisper_transcription(cfg, body); return
+        if method == "POST" and path.rstrip("/") == "/v1/embeddings":
+            ok_emb, err_emb = self.ensure_embedding_worker(cfg)
+            if not ok_emb:
+                payload = json.dumps({"error": {"message": err_emb, "type": "embedding_worker_error"}}).encode("utf-8")
+                self.send_response(503); self.send_header("Content-Type", "application/json"); self.end_headers(); self.wfile.write(payload); return
+            self._proxy_request(cfg, method, path, body, False, override_port=int(cfg["ports"].get("embedding", 8082))); return
         is_anthropic = (method == "POST" and path.rstrip("/") == "/v1/messages")
         if is_anthropic and body: body, path = translate_anthropic_to_openai(body), "/v1/chat/completions"
         if method == "POST" and body:
@@ -285,10 +330,10 @@ class RouterHandler(http.server.BaseHTTPRequestHandler):
             with REQ_LOCK: ACTIVE_REQUESTS = max(0, ACTIVE_REQUESTS - 1)
             LAST_ACTIVITY = time.time()
 
-    def _proxy_request(self, cfg, method, path, body, is_anthropic):
+    def _proxy_request(self, cfg, method, path, body, is_anthropic, override_port=None):
         headers = {k: v for k, v in self.headers.items() if k.lower() not in ("host", "content-length")}
         p_strata, p_llama = cfg["ports"]["strata"], cfg["ports"]["llamacpp"]
-        target_port = p_strata if (cfg["hardware"].get("strata_enabled", True) and self.is_up(p_strata)) else p_llama
+        target_port = override_port if override_port else (p_strata if (cfg["hardware"].get("strata_enabled", True) and self.is_up(p_strata)) else p_llama)
         do_log = (method == "POST" and cfg["logging"].get("enabled") and cfg["logging"].get("log_dir"))
         t0, collected = time.perf_counter(), bytearray()
         def _send(port_num):
