@@ -1,4 +1,4 @@
-# AI-Switcher with LIVE-MONITOR (`v1.6`)
+# AI-Switcher with LIVE-MONITOR (`v1.7`)
 
 A lightweight, zero-overhead **Local AI Model Switcher, Smart Auto-Switching Reverse-Proxy Router, System-Tray Applet, Modern GTK3 Control Center, VS Code Auto-Configurator, and Real-Time Terminal Monitor** built and tested on **Ubuntu 26.04 LTS** for Linux workstations running **llama.cpp** and **Strata Engine** side by side.
 
@@ -6,7 +6,7 @@ Designed and battle-tested on an **HP Z840 Dual-Xeon Workstation** with **256 GB
 
 ## Visual Preview
 
-### System Tray & Workflow Presets (`ai-tray.py` v1.6)
+### System Tray & Workflow Presets (`ai-tray.py` v1.7)
 ![System Tray Menu](docs/images/tray_menu.png)
 
 ### Dark-Card Control Center (`ai_settings_gui.py`)
