@@ -32,7 +32,7 @@ Designed and battle-tested on an **HP Z840 Dual-Xeon Workstation** with **256 GB
 * **Modern GTK3 Control Center (`ai_config.py` & `ai_settings_gui.py`):** Dark-card GTK3 interface (`HeaderBar` + `StackSwitcher`) to manage model profiles, GGUF paths, badges, ports, CPU threads, NUMA binding, IDE auto-sync, and logging settings in `~/.config/ai-switcher/config.json`.
 * **Automatic VS Code IDE Sync (`ai_ide_sync.py`):** Keeps **Cline** (`state.vscdb`) and **Continue** (`~/.continue/config.yaml`) synchronized with timestamped backups.
 * **Desktop System-Tray & Live Terminal Monitor (`ai-tray.py` & `ai-monitor.py`):** 1-click **Workflow Presets** (`Coding Mode`, `Deep Research Mode`, `Gaming Mode`), dynamic SVG badges, and a 0.8s CLI dashboard showing live `Tok/W` efficiency, NUMA locality / single-socket UMA status, and KV-cache utilization.
-* **Automated Pre-Release Test Suite (`tests/test_release_suite.py`):** **21/21 automated tests** covering syntax, schema migration, single/multi-socket topology detection, smart task/context routing, KV-cache slot snapshots, CPU embeddings, VRAM guard, and energy analytics.
+* **Automated Pre-Release Test Suite (`tests/test_release_suite.py`):** **23/23 automated tests** covering syntax, schema migration, single/multi-socket topology detection, smart task/context routing, KV-cache slot snapshots, CPU embeddings, VRAM guard, and energy analytics.
 
 ## Reference Benchmarks (RTX 3090 24 GB @ 330W / 1800 MHz / P0 Mem)
 
@@ -57,7 +57,7 @@ ai-switch preload gemma4            # Pre-warm GGUF weights into local RAM page 
 ai-switch embed-on                  # Start zero-VRAM CPU embedding worker (Port 8082)
 ai-switch off                       # Stop all AI services, save KV slot & free 24 GB VRAM
 python3 scripts/ai-monitor.py       # Launch terminal live monitor
-python3 tests/test_release_suite.py # Run 21/21 automated verification tests
+python3 tests/test_release_suite.py # Run 23/23 automated verification tests
 ```
 
 ## License
