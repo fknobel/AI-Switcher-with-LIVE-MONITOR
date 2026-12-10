@@ -2,7 +2,7 @@
 
 A lightweight, zero-overhead **Local AI Model Switcher, Smart Auto-Switching Reverse-Proxy Router, System-Tray Applet, Modern GTK3 Control Center, VS Code Auto-Configurator, and Real-Time Terminal Monitor** built and tested on **Ubuntu 26.04 LTS** for Linux workstations running **llama.cpp** and **Strata Engine** side by side.
 
-Designed and battle-tested on an **HP Z840 Dual-Xeon Workstation** with **256 GB ECC RAM** and an **NVIDIA RTX 3090 (24 GB VRAM)** for seamless agentic coding workflows (VS Code / Cline / Continue) at **210–350+ tokens/sec** — while remaining fully configurable for any single- or multi-socket Linux GPU workstation.
+Designed and battle-tested on an **HP Z840 Dual-Xeon Workstation** with **256 GB ECC RAM** and an **NVIDIA RTX 3090 (24 GB VRAM)** for seamless agentic coding workflows (VS Code / Cline / Continue) at **210–350+ tokens/sec** — while remaining fully portable and auto-configured for any **single-socket or multi-socket** Linux GPU workstation.
 
 ## Visual Preview
 
@@ -17,29 +17,22 @@ Designed and battle-tested on an **HP Z840 Dual-Xeon Workstation** with **256 GB
 
 ## Architecture & Design Rationale (Why & How)
 
-* **Dual-Engine Reverse Proxy (`ai-router.py`, Port ` 8085`):** Strata powers long-context MoE speed (210-350+ Tok/s), while `llama.cpp` supports dense and specialized GGUFs. The router exposes one stable OpenAI endpoint for Cline/Continue.
-* **Api Auto-Switching & Model Aliases:** Maps OpenAI/Anthropic names (`gpt-4o`, `claude-3-7-sonnet`) to local profiles and hot-swaps the backend on demand with thread-locked `health` polling.
-* **Context-Overflow Fallback (`fallback_profile`):** If a smaller-context model returns HTTP 400 (context exceeded), the router automatically escalates to `256K` `qwen4-strata` and retries seamlessly.
-* **VRAM Pre-Flight Guard (`ai-switch`):** Queries `nvidia-smi` before loading a new model, ignoring replaceable AIservers, and blocks with `NOTIFIE_SEND` if DeVinci Resolve or games occupy too much VRAM.
-* **NUMA Node Pinning (`ai_config.py`):** Binds memory and CPU execution via `numactl` to the GPU socket to avoid cross-socket QPI latency on dual-Xeon systems.
-* **4 MB Rotating Logger & Payload Inspector (`ai_logs_view.py`):** Caps log chunks at 4 MB, maintains token-weighted Min/Avg/Max stats in `ai_logs_index.json`, and formats the last request/response via `--last`.
+* **Dual-Engine Reverse Proxy (`ai-router.py`, Port `8085`):** Strata powers long-context MoE speed (210–350+ Tok/s), while `llama.cpp` supports dense and specialized GGUFs. The router exposes one unified OpenAI & Anthropic (`/v1/messages`) endpoint for Cline and Continue.
+* **Smart Task & Proactive Context Auto-Routing (`auto-code`):** Routes short prompts to `fast_profile` (`qwen4-strata`) and tool-calling / complex reasoning tasks to `deep_profile` (`gemma4-31b`), while proactively escalating oversized prompts to `long_context_profile` (`gpt120b`) before hitting backend context limits.
+* **Portable Single- & Multi-Socket Topology (`ai_config.py`):** Auto-detects NUMA nodes, PCI-attached GPU locality, and RAM/VRAM capacity — binding memory via `numactl` on dual-socket workstations while cleanly bypassing `numactl` on single-socket desktops.
+* **KV-Cache Slot Snapshots & Zero-VRAM CPU Embeddings (`ai-switch`):** Saves and restores `llama.cpp` slot 0 KV-cache snapshots (`/slots/0`) with LRU pruning and runs an isolated CPU embedding worker (`Port 8082`) on the background NUMA node (or single-socket CPU) for `/v1/embeddings`.
+* **VRAM Pre-Flight Guard (`ai-switch`):** Queries `nvidia-smi` before loading a model, ignoring replaceable AI servers, and blocks with `notify-send` if DaVinci Resolve or games occupy too much VRAM.
+* **4 MB Rotating Logger & Energy Analytics (`ai_logs_view.py`):** Caps JSONL log chunks at 4 MB, maintains token-weighted Min/Avg/Max stats in `ai_logs_index.json`, estimates energy consumption (`Wh` & `Tok/Wh`), and inspects payloads via `--last`.
 
 ## Key Features
 
-* **Zero-Click API Auto-Switching & Unified `/v1/models` (`ai-router.py`):** Exposes `http://127.0.0.1:8085`, lists all configured profiles under `GET /v1/models`, and automatically hot-swaps the active backend (`llama.cpp` or Strata) when an incoming `/v1/chat/completions` request targets another configured model ID.
-* **VRAM Pre-Flight Guard (`ai-switch`):** Checks available GPU VRAM (ignoring replaceable AI server allocations) before loading a model and blocks with a desktop alert (`notify-send`) if third-party workloads (e.g., DaVinci Resolve or games) occupy too much VRAM.
-* **Bidirectional GPU Power Hooks (`RTX_Linux_Tray` Integration):** Automatically sets `330W` (`work`) via `gpu-tray-helper` when activating an AI profile and drops to `280W` (`silent`) on `ai-switch preload gemma4        # Pre-warm GGUF weights into NUMA Node 1 RAM
-ai-switch off` or idle timeout.
-* **Modern GTK3 Control Center (`ai_config.py` & `ai_settings_gui.py`):** Dark-card GTK3 interface (`HeaderBar` + `StackSwitcher`) launched from the tray to manage model profiles, GGUF paths, custom taskbar badges, ports, CPU threads, NUMA binding, IDE auto-sync, and logging settings in `~/.config/ai-switcher/config.json`.
-* **Automatic VS Code IDE Sync (`ai_ide_sync.py`):** Automatically configures **Cline** (`state.vscdb` endpoint, active model ID, context window safety limit, and global `context-handoff.md` rule) and **Continue** (`~/.continue/config.yaml` with all configured profiles) on manual profile switches (with timestamped backups).
-* **4 MB Auto-Rotating Session Logger & Telemetry (`ai-router.py`):** Toggleable JSONL session logging with **4 MB auto-rotation** (`ai_log_<YYYY-MM-DD_HH-MM-SS>_<engine>_<model>.jsonl`) and an atomic **`ai_logs_index.json`** summary index tracking token-weighted **Min / Avg / Max** `TG` & `PP` speeds.
-* **Desktop System-Tray & Live Terminal Monitor (`ai-tray.py` & `ai-monitor.py`):** Dynamic SVG taskbar badges, 2s live polling, and a 0.8s CLI dashboard for GPU metrics, token totals, and KV-cache hit rates.
-* **Automated Pre-Release Test Suite (`tests/test_release_suite.py`):** Verifies Python syntax, v1.5 config migration, single/multi-socket topology detection, smart auto-code/context routing, KV-cache slot snapshots, and CPU embedding worker, VRAM guard logic, GPU power hooks, router auto-switching, IDE sync, and log-rotation telemetry.
-
-* **Portable Hardware Topology Detection (`ai_config.py`):** Auto-detects single-socket desktops vs. multi-socket NUMA workstations, PCI-attached GPU nodes, and RAM/VRAM limits — safely bypassing `numactl` on single-socket systems.
-* **Smart Task & Proactive Context Auto-Routing (`ai-router.py`):** Exposes virtual `auto-code` routing (fast vs. deep profile selection) and escalates oversized prompts to `long_context_profile` before hitting context limits.
-* **KV-Cache Slot Snapshots & Zero-VRAM CPU Embeddings (`ai-switch`):** Saves/restores `llama.cpp` slot 0 states with LRU pruning and runs an isolated CPU embedding worker (`Port 8082`) on the background NUMA node (or single-socket CPU) for `/v1/embeddings`.
-* **NUMA Locality / UMA Monitor, `Tok/W` Efficiency & 1-Click Workflow Presets:** Live NUMA hit-rate & `Tok/W` tracking in `ai-monitor.py`, session `Wh` / `Tok/Wh` analytics in `ai_logs_view.py`, and combined `Coding` / `Deep Research` / `Gaming` presets in `ai-tray.py`.
+* **Zero-Click API Auto-Switching & Unified `/v1/models` (`ai-router.py`):** Exposes `http://127.0.0.1:8085`, lists all profiles plus the virtual `auto-code` router under `GET /v1/models`, and hot-swaps backends on demand.
+* **Zero-VRAM CPU Embedding Worker & Whisper Hook (`ai-switch` & `ai-router.py`):** Auto-starts `ai-embedding.service` (`llama-server --embedding -ngl 0` on Port `8082`) on `POST /v1/embeddings` and supports optional local speech-to-text via `POST /v1/audio/transcriptions` (`whisper.cpp`).
+* **Bidirectional GPU Power Hooks (`RTX_Linux_Tray` Integration):** Automatically sets `330W` (`work`) via `gpu-tray-helper` when activating an AI profile and drops to `280W` (`silent`) on `ai-switch off` or idle timeout.
+* **Modern GTK3 Control Center (`ai_config.py` & `ai_settings_gui.py`):** Dark-card GTK3 interface (`HeaderBar` + `StackSwitcher`) to manage model profiles, GGUF paths, badges, ports, CPU threads, NUMA binding, IDE auto-sync, and logging settings in `~/.config/ai-switcher/config.json`.
+* **Automatic VS Code IDE Sync (`ai_ide_sync.py`):** Keeps **Cline** (`state.vscdb`) and **Continue** (`~/.continue/config.yaml`) synchronized with timestamped backups.
+* **Desktop System-Tray & Live Terminal Monitor (`ai-tray.py` & `ai-monitor.py`):** 1-click **Workflow Presets** (`Coding Mode`, `Deep Research Mode`, `Gaming Mode`), dynamic SVG badges, and a 0.8s CLI dashboard showing live `Tok/W` efficiency, NUMA locality / single-socket UMA status, and KV-cache utilization.
+* **Automated Pre-Release Test Suite (`tests/test_release_suite.py`):** **21/21 automated tests** covering syntax, schema migration, single/multi-socket topology detection, smart task/context routing, KV-cache slot snapshots, CPU embeddings, VRAM guard, and energy analytics.
 
 ## Reference Benchmarks (RTX 3090 24 GB @ 330W / 1800 MHz / P0 Mem)
 
@@ -57,12 +50,14 @@ ai-switch off` or idle timeout.
 # 1-Click setup & GUI configuration wizard
 chmod +x scripts/install.sh && ./scripts/install.sh
 
-# Switch models or manage services
+# Switch models, preload RAM cache, or manage background embeddings
 ai-switch qwen4-strata              # Activate Strata Qwen4 35B XL & sync VS Code (Port 8081)
 ai-switch gemma4                    # Activate Gemma 4 26B-A4B & sync VS Code (Port 8080)
-ai-switch off                       # Stop all AI services, free 24 GB VRAM & set GPU Silent mode
+ai-switch preload gemma4            # Pre-warm GGUF weights into local RAM page cache
+ai-switch embed-on                  # Start zero-VRAM CPU embedding worker (Port 8082)
+ai-switch off                       # Stop all AI services, save KV slot & free 24 GB VRAM
 python3 scripts/ai-monitor.py       # Launch terminal live monitor
-python3 tests/test_release_suite.py # Run automated verification suite
+python3 tests/test_release_suite.py # Run 21/21 automated verification tests
 ```
 
 ## License
