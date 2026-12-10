@@ -6,9 +6,11 @@ Designed and battle-tested on an **HP Z840 Dual-Xeon Workstation** with **256 GB
 
 ## Visual Preview
 
-| System Tray Menu (`ai-tray.py`) | Dark-Card Control Center (`ai_settings_gui.py`) |
-| :---: | :---: |
-| ![System Tray Menu](docs/images/tray_menu.png) | ![Control Center](docs/images/control_center.png) |
+### System Tray & Workflow Presets (`ai-tray.py` v1.6)
+![System Tray Menu](docs/images/tray_menu.png)
+
+### Dark-Card Control Center (`ai_settings_gui.py`)
+![Control Center](docs/images/control_center.png)
 
 ### Real-Time Terminal Monitor (`ai-monitor.py`)
 ![Terminal Live Monitor](docs/images/terminal_monitor.png)
