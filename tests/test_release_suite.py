@@ -100,5 +100,39 @@ class TestReleaseSuite(unittest.TestCase):
         self.assertEqual(reply, "Hello")
         self.assertEqual(tools, ["read_file{}"])
 
+
+    def test_10_router_status_and_anthropic_adapter(self):
+        srv = ai_router.ThreadingHTTPServer(("127.0.0.1", 0), ai_router.RouterHandler)
+        port = srv.server_address[1]
+        threading.Thread(target=srv.serve_forever, daemon=True).start()
+        try:
+            with urllib.request.urlopen(f"http://127.0.0.1:{port}/v1/status", timeout=2) as r:
+                st = json.loads(r.read().decode())
+                self.assertIn("active_requests", st)
+                self.assertEqual(st["active_requests"], 0)
+            anth_req = json.dumps({
+                "model": "claude-3-7-sonnet", "system": "You are a coder.",
+                "messages": [{"role": "user", "content": [{"type": "text", "text": "Hi"}]}],
+                "tools": [{"name": "run_cmd", "description": "Run", "input_schema": {"type": "object"}}]
+            }).encode()
+            oai = json.loads(ai_router.translate_anthropic_to_openai(anth_req).decode())
+            self.assertEqual(oai["messages"][0]["role"], "system")
+            self.assertEqual(oai["tools"][0]["function"]["name"], "run_cmd")
+        finally:
+            srv.shutdown(); srv.server_close()
+
+    def test_11_sse_usage_telemetry_fallback(self):
+        cfg = ai_config.load_config()
+        sse = b'data: {"choices":[{"delta":{"content":"ok"}}]}\ndata: {"usage":{"prompt_tokens":42,"completion_tokens":18}}\n'
+        tele = ai_router.extract_telemetry(cfg, cfg["ports"]["llamacpp"], sse)
+        self.assertIsNotNone(tele)
+        self.assertEqual(tele["in_new"], 42)
+        self.assertEqual(tele["out_tok"], 18)
+
+    def test_12_gpu_tray_syntax_and_ipc(self):
+        gpu_tray_p = "/mnt/projekt1/Programmierung/RTX_Linux_Tray/bin/gpu-tray.py"
+        if os.path.exists(gpu_tray_p):
+            py_compile.compile(gpu_tray_p, doraise=True)
+
 if __name__ == "__main__":
     unittest.main(verbosity=2)

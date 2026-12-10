@@ -1,12 +1,16 @@
 #!/usr/bin/env python3
-import http.server, socketserver, urllib.request, os, re, json, time, subprocess, threading
+import http.server, socketserver, urllib.request, urllib.error, os, re, json, time, subprocess, threading
 from ai_config import load_config
 
-LOG_LOCK = threading.Lock()
-SWITCH_LOCK = threading.Lock()
+LOG_LOCK, SWITCH_LOCK, REQ_LOCK = threading.Lock(), threading.Lock(), threading.Lock()
 ACTIVE_LOG = {"dir": None, "key": None, "path": None}
-LAST_ACTIVITY = time.time()
+LAST_ACTIVITY, ACTIVE_REQUESTS = time.time(), 0
 RE_STRATA = re.compile(r'prompt (\d+) tokens = (\d+) reused \+ (\d+) read in (\d+) ms \((\d+(?:\.\d+)?) tok/s\),\s*(\d+) generated in (\d+) ms \((\d+(?:\.\d+)?) tok/s\)')
+
+def notify_desktop(cfg, title, msg):
+    if not cfg.get("automation", {}).get("notify_on_switch", True): return
+    try: subprocess.Popen(["notify-send", "-a", "AI-Router", "-i", "dialog-information", title, msg], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, start_new_session=True)
+    except Exception: pass
 
 def slugify(txt):
     return re.sub(r'[^a-zA-Z0-9._-]+', '-', (txt or "unknown").strip()).strip('-').lower()[:48] or "unknown"
@@ -16,22 +20,19 @@ def resolve_profile(cfg, model_name):
     q = model_name.strip().lower()
     for p in cfg.get("profiles", []):
         aliases = [str(a).strip().lower() for a in p.get("aliases", [])]
-        if q in (p["id"].lower(), p["label"].lower(), p["desc"].lower(), *aliases):
-            return p
+        if q in (p["id"].lower(), p["label"].lower(), p["desc"].lower(), *aliases): return p
     return None
 
 def get_active_profile_id(cfg):
     for eng_key, svc_key in (("strata", "strata"), ("llamacpp", "llamacpp")):
         svc = cfg["services"][svc_key]
         try:
-            if subprocess.check_output(["systemctl", "is-active", svc], text=True, stderr=subprocess.DEVNULL, timeout=0.5).strip() != "active":
-                continue
+            if subprocess.check_output(["systemctl", "is-active", svc], text=True, stderr=subprocess.DEVNULL, timeout=0.5).strip() != "active": continue
             if eng_key == "strata": return "qwen4-strata"
             desc = subprocess.check_output(["systemctl", "show", "-p", "Description", "--value", svc], text=True, timeout=0.5).strip()
             for p in cfg.get("profiles", []):
                 if p.get("engine") == "llamacpp" and (p["desc"] in desc or p["id"] in desc.lower()): return p["id"]
-        except Exception:
-            pass
+        except Exception: pass
     return None
 
 def detect_engine_model(cfg, target_port, req_body):
@@ -41,8 +42,7 @@ def detect_engine_model(cfg, target_port, req_body):
         try:
             rj = json.loads(req_body.decode("utf-8", errors="ignore"))
             if rj.get("model"): model = os.path.basename(str(rj["model"])).replace(".gguf", "")
-        except Exception:
-            pass
+        except Exception: pass
     return engine, slugify(model or ("qwen4-35xl" if engine == "strata" else "model"))
 
 def extract_telemetry(cfg, target_port, resp_bytes):
@@ -55,20 +55,22 @@ def extract_telemetry(cfg, target_port, resp_bytes):
                     if "generated in" in l and (m := RE_STRATA.search(l)):
                         _, ru, rd, pm, pt, gt, gm, tt = m.groups()
                         return {"tg_tok_s": float(tt), "pp_tok_s": float(pt), "in_cached": int(ru), "in_new": int(rd), "out_tok": int(gt), "tg_ms": float(gm), "pp_ms": float(pm)}
-        except Exception:
-            pass
+        except Exception: pass
     elif resp_bytes:
         try:
             for line in reversed(resp_bytes.decode("utf-8", errors="ignore").splitlines()):
                 s = line[6:].strip() if line.startswith("data: ") else line.strip()
-                if s.startswith("{") and '"timings"' in s:
-                    tm = json.loads(s).get("timings") or {}
-                    if "predicted_per_second" in tm:
-                        return {"tg_tok_s": round(float(tm.get("predicted_per_second", 0.0)), 2), "pp_tok_s": round(float(tm.get("prompt_per_second", 0.0)), 2),
-                                "in_cached": int(tm.get("cache_n", 0)), "in_new": int(tm.get("prompt_n", 0)), "out_tok": int(tm.get("predicted_n", 0)),
-                                "tg_ms": round(float(tm.get("predicted_ms", 0.0)), 1), "pp_ms": round(float(tm.get("prompt_ms", 0.0)), 1)}
-        except Exception:
-            pass
+                if not s.startswith("{"): continue
+                obj = json.loads(s)
+                if "timings" in obj and isinstance(obj["timings"], dict) and "predicted_per_second" in obj["timings"]:
+                    tm = obj["timings"]
+                    return {"tg_tok_s": round(float(tm.get("predicted_per_second", 0.0)), 2), "pp_tok_s": round(float(tm.get("prompt_per_second", 0.0)), 2),
+                            "in_cached": int(tm.get("cache_n", 0)), "in_new": int(tm.get("prompt_n", 0)), "out_tok": int(tm.get("predicted_n", 0)),
+                            "tg_ms": round(float(tm.get("predicted_ms", 0.0)), 1), "pp_ms": round(float(tm.get("prompt_ms", 0.0)), 1)}
+                if "usage" in obj and isinstance(obj["usage"], dict):
+                    u = obj["usage"]
+                    return {"tg_tok_s": 0.0, "pp_tok_s": 0.0, "in_cached": 0, "in_new": int(u.get("prompt_tokens", 0)), "out_tok": int(u.get("completion_tokens", 0)), "tg_ms": 0.0, "pp_ms": 0.0}
+        except Exception: pass
     return None
 
 def update_index(log_dir, filename, log_path, engine, model, ts, tele):
@@ -101,8 +103,7 @@ def update_index(log_dir, filename, log_path, engine, model, ts, tele):
 def write_log(cfg, target_port, method, path, req_body, status, resp_bytes, duration_s):
     with LOG_LOCK:
         try:
-            log_dir = cfg["logging"]["log_dir"]
-            max_bytes = int(cfg["logging"].get("max_file_mb", 4)) * 1024 * 1024
+            log_dir, max_bytes = cfg["logging"]["log_dir"], int(cfg["logging"].get("max_file_mb", 4)) * 1024 * 1024
             os.makedirs(log_dir, exist_ok=True)
             engine, model = detect_engine_model(cfg, target_port, req_body)
             key, cur = f"{engine}_{model}", ACTIVE_LOG["path"]
@@ -117,15 +118,34 @@ def write_log(cfg, target_port, method, path, req_body, status, resp_bytes, dura
                      "response": resp_bytes.decode("utf-8", errors="replace") if resp_bytes else None}
             with open(cur, "a", encoding="utf-8") as f: f.write(json.dumps(entry, ensure_ascii=False) + "\n")
             update_index(log_dir, os.path.basename(cur), cur, engine, model, ts, tele)
-        except Exception:
-            pass
+        except Exception: pass
+
+def translate_anthropic_to_openai(body):
+    try:
+        data = json.loads(body.decode("utf-8"))
+        msgs = []
+        if data.get("system"):
+            sys_txt = data["system"] if isinstance(data["system"], str) else "\n".join(b.get("text", "") for b in data["system"] if isinstance(b, dict))
+            if sys_txt: msgs.append({"role": "system", "content": sys_txt})
+        for m in data.get("messages", []):
+            c = m.get("content", "")
+            if isinstance(c, list):
+                c = "\n".join(b.get("text", json.dumps(b)) for b in c if isinstance(b, dict))
+            msgs.append({"role": m.get("role", "user"), "content": c})
+        oai = {"model": data.get("model", ""), "messages": msgs, "stream": bool(data.get("stream", False))}
+        if "temperature" in data: oai["temperature"] = data["temperature"]
+        if "max_tokens" in data: oai["max_tokens"] = data["max_tokens"]
+        if data.get("tools"):
+            oai["tools"] = [{"type": "function", "function": {"name": t["name"], "description": t.get("description", ""), "parameters": t.get("input_schema", {})}} for t in data["tools"]]
+        return json.dumps(oai).encode("utf-8")
+    except Exception: return body
 
 def idle_watchdog():
     while True:
         time.sleep(30)
         cfg = load_config()
         timeout_min = float(cfg.get("hardware", {}).get("idle_timeout_min", 0))
-        if timeout_min > 0 and (time.time() - LAST_ACTIVITY) >= timeout_min * 60:
+        if timeout_min > 0 and ACTIVE_REQUESTS == 0 and (time.time() - LAST_ACTIVITY) >= timeout_min * 60:
             if get_active_profile_id(cfg):
                 subprocess.run([os.path.join(cfg["paths"]["base_dir"], "ai-switch"), "off"], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
 
@@ -136,14 +156,16 @@ class RouterHandler(http.server.BaseHTTPRequestHandler):
         try: urllib.request.urlopen(f"http://localhost:{port}/v1/models", timeout=0.3); return True
         except Exception: return False
 
-    def ensure_requested_model(self, cfg, body):
+    def ensure_requested_model(self, cfg, body, force_restart=False, reason=""):
         if not body or not cfg.get("automation", {}).get("auto_switch_on_request", True): return True, ""
         try: req_model = json.loads(body.decode("utf-8", errors="ignore")).get("model", "")
         except Exception: return True, ""
-        target_prof = resolve_profile(cfg, req_model)
+        target_prof = resolve_profile(cfg, req_model) or (resolve_profile(cfg, get_active_profile_id(cfg)) if force_restart else None)
         if not target_prof: return True, ""
         with SWITCH_LOCK:
-            if get_active_profile_id(cfg) == target_prof["id"]: return True, ""
+            if not force_restart and get_active_profile_id(cfg) == target_prof["id"]: return True, ""
+            label = f"{target_prof['label']} ({reason})" if reason else target_prof["label"]
+            notify_desktop(cfg, "AI-Router Auto-Switch", f"Lade {label}...")
             sw_bin = os.path.join(cfg["paths"]["base_dir"], "ai-switch")
             res = subprocess.run([sw_bin, target_prof["id"], "--no-ide-sync"], capture_output=True, text=True)
             if res.returncode != 0: return False, (res.stdout + res.stderr).strip() or "Auto-switch failed"
@@ -155,10 +177,14 @@ class RouterHandler(http.server.BaseHTTPRequestHandler):
             return False, f"Timeout waiting for {target_prof['id']} on port {port}"
 
     def forward(self, method):
-        global LAST_ACTIVITY
+        global LAST_ACTIVITY, ACTIVE_REQUESTS
         LAST_ACTIVITY = time.time()
-        cfg = load_config()
-        if method == "GET" and self.path.rstrip("/") == "/v1/models":
+        cfg, path = load_config(), self.path
+        if method == "GET" and path.rstrip("/") == "/v1/status":
+            payload = json.dumps({"active_model": get_active_profile_id(cfg), "active_requests": ACTIVE_REQUESTS, "idle_sec": round(time.time() - LAST_ACTIVITY, 1)}).encode()
+            self.send_response(200); self.send_header("Content-Type", "application/json"); self.send_header("Content-Length", str(len(payload)))
+            self.end_headers(); self.wfile.write(payload); return
+        if method == "GET" and path.rstrip("/") == "/v1/models":
             models = [{"id": p["id"], "object": "model", "owned_by": p.get("engine", "local"), "description": p.get("desc", "")} for p in cfg.get("profiles", [])]
             payload = json.dumps({"object": "list", "data": models}).encode("utf-8")
             self.send_response(200); self.send_header("Content-Type", "application/json"); self.send_header("Content-Length", str(len(payload)))
@@ -166,49 +192,71 @@ class RouterHandler(http.server.BaseHTTPRequestHandler):
 
         length = int(self.headers.get("Content-Length", 0))
         body = self.rfile.read(length) if length else None
-        if method == "POST":
+        is_anthropic = (method == "POST" and path.rstrip("/") == "/v1/messages")
+        if is_anthropic and body:
+            body, path = translate_anthropic_to_openai(body), "/v1/chat/completions"
+        if method == "POST" and body:
+            try:
+                rj = json.loads(body.decode("utf-8"))
+                if rj.get("stream") and "stream_options" not in rj:
+                    rj["stream_options"] = {"include_usage": True}
+                    body = json.dumps(rj).encode("utf-8")
+            except Exception: pass
             ok, err_msg = self.ensure_requested_model(cfg, body)
             if not ok:
                 payload = json.dumps({"error": {"message": err_msg, "type": "vram_or_switch_error"}}).encode("utf-8")
                 self.send_response(503); self.send_header("Content-Type", "application/json"); self.end_headers(); self.wfile.write(payload); return
 
+        with REQ_LOCK: ACTIVE_REQUESTS += 1
+        try: self._proxy_request(cfg, method, path, body, is_anthropic)
+        finally:
+            with REQ_LOCK: ACTIVE_REQUESTS = max(0, ACTIVE_REQUESTS - 1)
+            LAST_ACTIVITY = time.time()
+
+    def _proxy_request(self, cfg, method, path, body, is_anthropic):
         headers = {k: v for k, v in self.headers.items() if k.lower() not in ("host", "content-length")}
         p_strata, p_llama = cfg["ports"]["strata"], cfg["ports"]["llamacpp"]
         target_port = p_strata if (cfg["hardware"].get("strata_enabled", True) and self.is_up(p_strata)) else p_llama
-        req = urllib.request.Request(f"http://localhost:{target_port}{self.path}", data=body, headers=headers, method=method)
         do_log = (method == "POST" and cfg["logging"].get("enabled") and cfg["logging"].get("log_dir"))
         t0, collected = time.perf_counter(), bytearray()
         def _send(port_num):
-            r = urllib.request.Request(f"http://localhost:{port_num}{self.path}", data=body, headers=headers, method=method)
+            r = urllib.request.Request(f"http://localhost:{port_num}{path}", data=body, headers=headers, method=method)
             return urllib.request.urlopen(r, timeout=600)
         try:
-            try:
-                resp_ctx = _send(target_port)
+            try: resp_ctx = _send(target_port)
             except urllib.error.HTTPError as he:
                 err_txt = he.read().decode("utf-8", errors="ignore")
                 fb = cfg.get("automation", {}).get("fallback_profile", "")
                 if method == "POST" and fb and any(k in err_txt.lower() for k in ("context", "exceed", "too long", "max_tokens")):
-                    ok_fb, _ = self.ensure_requested_model(cfg, json.dumps({"model": fb}).encode())
-                    if ok_fb:
-                        target_port = p_strata if (fb == "qwen4-strata" and self.is_up(p_strata)) else p_llama
-                        resp_ctx = _send(target_port)
-                    else:
-                        raise
-                else:
-                    raise
+                    ok_fb, _ = self.ensure_requested_model(cfg, json.dumps({"model": fb}).encode(), reason="Context-Fallback")
+                    if not ok_fb: raise
+                    target_port = p_strata if (fb == "qwen4-strata" and self.is_up(p_strata)) else p_llama
+                    resp_ctx = _send(target_port)
+                else: raise
+            except urllib.error.URLError:
+                ok_rc, _ = self.ensure_requested_model(cfg, body, force_restart=True, reason="Auto-Recovery")
+                if not ok_rc: raise
+                resp_ctx = _send(target_port)
             with resp_ctx as resp:
-                self.send_response(resp.status)
-                for k, v in resp.getheaders():
-                    if k.lower() not in ("transfer-encoding", "connection"): self.send_header(k, v)
-                self.end_headers()
-                while chunk := resp.read(4096):
-                    self.wfile.write(chunk); self.wfile.flush()
-                    if do_log: collected.extend(chunk)
-                LAST_ACTIVITY = time.time()
-                if do_log: write_log(cfg, target_port, method, self.path, body, resp.status, collected, time.perf_counter() - t0)
+                if is_anthropic:
+                    raw = resp.read(); collected.extend(raw)
+                    oai = json.loads(raw.decode("utf-8", errors="ignore"))
+                    txt = oai.get("choices", [{}])[0].get("message", {}).get("content", "")
+                    out = json.dumps({"id": oai.get("id", "msg_local"), "type": "message", "role": "assistant", "content": [{"type": "text", "text": txt}], "model": oai.get("model", "local"), "stop_reason": "end_turn"}).encode()
+                    self.send_response(200); self.send_header("Content-Type", "application/json"); self.send_header("Content-Length", str(len(out)))
+                    self.end_headers(); self.wfile.write(out)
+                else:
+                    self.send_response(resp.status)
+                    for k, v in resp.getheaders():
+                        if k.lower() not in ("transfer-encoding", "connection"): self.send_header(k, v)
+                    self.end_headers()
+                    while chunk := resp.read(4096):
+                        self.wfile.write(chunk); self.wfile.flush()
+                        if do_log: collected.extend(chunk)
+                if do_log: write_log(cfg, target_port, method, path, body, resp.status, collected, time.perf_counter() - t0)
         except Exception as e:
             self.send_response(502); self.end_headers(); err = str(e).encode(); self.wfile.write(err)
-            if do_log: write_log(cfg, target_port, method, self.path, body, 502, err, time.perf_counter() - t0)
+            if do_log: write_log(cfg, target_port, method, path, body, 502, err, time.perf_counter() - t0)
     def log_message(self, *args): pass
 
 class ThreadingHTTPServer(socketserver.ThreadingMixIn, http.server.HTTPServer): daemon_threads = True

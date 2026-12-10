@@ -169,9 +169,17 @@ class AITrayApp:
                 ps = float(re.search(r'llamacpp:tokens_predicted_seconds_total\s+([0-9.]+)', mtxt).group(1))
                 it = float(re.search(r'llamacpp:prompt_tokens_total\s+([0-9.]+)', mtxt).group(1))
                 isec = float(re.search(r'llamacpp:prompt_seconds_total\s+([0-9.]+)', mtxt).group(1))
+                kv_str = ""
+                try:
+                    slots = json.loads(urllib.request.urlopen(f"http://127.0.0.1:{cfg['ports']['llamacpp']}/slots", timeout=0.3).read().decode())
+                    if isinstance(slots, list) and slots:
+                        used = sum(int(s.get("n_past", 0) or len(s.get("cache_tokens", []))) for s in slots)
+                        tot = sum(int(s.get("n_ctx", 0)) for s in slots)
+                        if tot > 0: kv_str = f" | KV: {round((used/tot)*100, 1)}%"
+                except Exception: pass
                 if ps > 0: self.lbl_tg.set_label(f"TG Ø: {pt/ps:.1f} Tok/s | Out: {int(pt):,}")
                 if isec > 0: self.lbl_pp.set_label(f"PP Ø: {it/isec:.1f} Tok/s | In: {int(it):,}")
-                self.lbl_tok.set_label(f"Tokens: In {int(it):,} | Out {int(pt):,}")
+                self.lbl_tok.set_label(f"Tokens: In {int(it):,} | Out {int(pt):,}{kv_str}")
             except Exception:
                 pass
         else:

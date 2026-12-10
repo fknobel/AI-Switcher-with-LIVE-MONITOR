@@ -6,7 +6,7 @@ CONFIG_PATH = os.path.join(CONFIG_DIR, "config.json")
 LEGACY_TRAY_CONFIG = os.path.join(CONFIG_DIR, "tray_config.json")
 
 DEFAULT_CONFIG = {
-    "version": "1.1",
+    "version": "1.2",
     "paths": {
         "base_dir": "/mnt/programme/Local_Ai/Basic_Config",
         "model_dir": "/mnt/programme/Local_Ai/models",
@@ -25,6 +25,7 @@ DEFAULT_CONFIG = {
     },
     "automation": {
         "auto_switch_on_request": True,
+        "notify_on_switch": True,
         "switch_timeout_sec": 90,
         "vram_guard_enabled": True,
         "vram_safety_margin_mb": 1024,
@@ -65,8 +66,8 @@ def load_config():
             cfg = _deep_merge(cfg, raw)
             vmap = {x["id"]: x.get("min_vram_mb", 14000) for x in DEFAULT_CONFIG["profiles"]}
             amap = {x["id"]: x.get("aliases", []) for x in DEFAULT_CONFIG["profiles"]}
-            changed = cfg.get("version") != "1.1"
-            cfg["version"] = "1.1"
+            changed = cfg.get("version") != "1.2"
+            cfg["version"] = "1.2"
             for pr in cfg.get("profiles", []):
                 if "min_vram_mb" not in pr:
                     pr["min_vram_mb"] = vmap.get(pr.get("id"), 14000)
