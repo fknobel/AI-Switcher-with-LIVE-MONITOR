@@ -13,6 +13,15 @@ Designed and battle-tested on an **HP Z840 Dual-Xeon Workstation** with **256 GB
 ### Real-Time Terminal Monitor (`ai-monitor.py`)
 ![Terminal Live Monitor](docs/images/terminal_monitor.png)
 
+## Architecture & Design Rationale (Why & How)
+
+* **Dual-Engine Reverse Proxy (`ai-router.py`, Port ` 8085`):** Strata powers long-context MoE speed (210-350+ Tok/s), while `llama.cpp` supports dense and specialized GGUFs. The router exposes one stable OpenAI endpoint for Cline/Continue.
+* **Api Auto-Switching & Model Aliases:** Maps OpenAI/Anthropic names (`gpt-4o`, `claude-3-7-sonnet`) to local profiles and hot-swaps the backend on demand with thread-locked `health` polling.
+* **Context-Overflow Fallback (`fallback_profile`):** If a smaller-context model returns HTTP 400 (context exceeded), the router automatically escalates to `256K` `qwen4-strata` and retries seamlessly.
+* **VRAM Pre-Flight Guard (`ai-switch`):** Queries `nvidia-smi` before loading a new model, ignoring replaceable AIservers, and blocks with `NOTIFIE_SEND` if DeVinci Resolve or games occupy too much VRAM.
+* **NUMA Node Pinning (`ai_config.py`):** Binds memory and CPU execution via `numactl` to the GPU socket to avoid cross-socket QPI latency on dual-Xeon systems.
+* **4 MB Rotating Logger & Payload Inspector (`ai_logs_view.py`):** Caps log chunks at 4 MB, maintains token-weighted Min/Avg/Max stats in `ai_logs_index.json`, and formats the last request/response via `--last`.
+
 ## Key Features
 
 * **Zero-Click API Auto-Switching & Unified `/v1/models` (`ai-router.py`):** Exposes `http://127.0.0.1:8085`, lists all configured profiles under `GET /v1/models`, and automatically hot-swaps the active backend (`llama.cpp` or Strata) when an incoming `/v1/chat/completions` request targets another configured model ID.
