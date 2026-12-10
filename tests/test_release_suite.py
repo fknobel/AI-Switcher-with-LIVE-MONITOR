@@ -134,5 +134,30 @@ class TestReleaseSuite(unittest.TestCase):
         if os.path.exists(gpu_tray_p):
             py_compile.compile(gpu_tray_p, doraise=True)
 
+
+    def test_13_numa_memory_policy_guard(self):
+        cfg = ai_config.load_config()
+        with tempfile.NamedTemporaryFile() as f1, tempfile.NamedTemporaryFile() as f2:
+            f1.truncate(1024 * 1024 * 10); f2.truncate(1024 * 1024 * 10)
+            with mock.patch.object(ai_switch, "get_numa_node_mem_mb", return_value=(124906, 80000)):
+                prefix, info = ai_switch.build_numa_prefix(cfg, [f1.name, f2.name])
+                self.assertIn("--membind=1", prefix)
+                self.assertIn("membind=1", info)
+            with mock.patch.object(ai_switch, "get_numa_node_mem_mb", return_value=(16384, 8000)):
+                prefix, info = ai_switch.build_numa_prefix(cfg, [f1.name, f2.name])
+                self.assertIn("--preferred=1", prefix)
+                self.assertIn("preferred=1", info)
+
+    def test_14_multishard_and_numa_preload(self):
+        cfg = ai_config.load_config()
+        with tempfile.TemporaryDirectory() as tmp:
+            s1 = os.path.join(tmp, "TestModel-00001-of-00002.gguf")
+            s2 = os.path.join(tmp, "TestModel-00002-of-00002.gguf")
+            open(s1, "wb").write(b"A" * 4096); open(s2, "wb").write(b"B" * 4096)
+            files = ai_switch.resolve_model_files(cfg, {"pattern": os.path.join(tmp, "*-00001-of-*.gguf")})
+            self.assertEqual(files, [s1, s2])
+            gb = ai_switch.preload_numa_cache(cfg, files, background=False)
+            self.assertGreaterEqual(gb, 0.0)
+
 if __name__ == "__main__":
     unittest.main(verbosity=2)

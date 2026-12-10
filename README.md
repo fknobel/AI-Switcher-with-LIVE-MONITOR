@@ -1,4 +1,4 @@
-# AI-Switcher with LIVE-MONITOR (`v1.2`)
+# AI-Switcher with LIVE-MONITOR (`v1.3`)
 
 A lightweight, zero-overhead **Local AI Model Switcher, Smart Auto-Switching Reverse-Proxy Router, System-Tray Applet, Modern GTK3 Control Center, VS Code Auto-Configurator, and Real-Time Terminal Monitor** built and tested on **Ubuntu 26.04 LTS** for Linux workstations running **llama.cpp** and **Strata Engine** side by side.
 
@@ -31,7 +31,7 @@ Designed and battle-tested on an **HP Z840 Dual-Xeon Workstation** with **256 GB
 * **Automatic VS Code IDE Sync (`ai_ide_sync.py`):** Automatically configures **Cline** (`state.vscdb` endpoint, active model ID, context window safety limit, and global `context-handoff.md` rule) and **Continue** (`~/.continue/config.yaml` with all configured profiles) on manual profile switches (with timestamped backups).
 * **4 MB Auto-Rotating Session Logger & Telemetry (`ai-router.py`):** Toggleable JSONL session logging with **4 MB auto-rotation** (`ai_log_<YYYY-MM-DD_HH-MM-SS>_<engine>_<model>.jsonl`) and an atomic **`ai_logs_index.json`** summary index tracking token-weighted **Min / Avg / Max** `TG` & `PP` speeds.
 * **Desktop System-Tray & Live Terminal Monitor (`ai-tray.py` & `ai-monitor.py`):** Dynamic SVG taskbar badges, 2s live polling, and a 0.8s CLI dashboard for GPU metrics, token totals, and KV-cache hit rates.
-* **Automated Pre-Release Test Suite (`tests/test_release_suite.py`):** Verifies Python syntax, v1.2 config migration, VRAM guard logic, GPU power hooks, router auto-switching, IDE sync, and log-rotation telemetry.
+* **Automated Pre-Release Test Suite (`tests/test_release_suite.py`):** Verifies Python syntax, v1.3 config migration, VRAM guard logic, GPU power hooks, router auto-switching, IDE sync, and log-rotation telemetry.
 
 ## Reference Benchmarks (RTX 3090 24 GB @ 330W / 1800 MHz / P0 Mem)
 

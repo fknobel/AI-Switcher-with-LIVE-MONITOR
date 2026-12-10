@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-import sys, os, glob, subprocess, time
+import sys, os, re, glob, subprocess, time
 
 sys.path.insert(0, "/mnt/programme/Local_Ai/Basic_Config")
 from ai_config import load_config
@@ -15,6 +15,63 @@ def apply_gpu_hook(cfg, state):
     if not auto.get("gpu_power_hook_enabled", True) or not os.path.exists(helper): return
     prof = auto.get("gpu_profile_active" if state == "active" else "gpu_profile_idle", "work" if state == "active" else "silent")
     subprocess.run(["sudo", "-n", helper, prof], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+
+def resolve_model_files(cfg, prof):
+    pat = prof.get("pattern", "")
+    if not pat: return []
+    matches = sorted(glob.glob(pat if os.path.isabs(pat) else os.path.join(cfg["paths"]["model_dir"], pat)))
+    if not matches: return []
+    first = matches[0]
+    m = re.search(r'-00001-of-(\d+)\.gguf$', first)
+    if m:
+        prefix = first[:m.start()]
+        shards = sorted(glob.glob(f"{prefix}-*-of-{m.group(1)}.gguf"))
+        return shards or [first]
+    return [first]
+
+def get_numa_node_mem_mb(node):
+    p = f"/sys/devices/system/node/node{node}/meminfo"
+    if not os.path.exists(p): return None, None
+    try:
+        info = {}
+        with open(p, encoding="utf-8") as f:
+            for l in f:
+                parts = l.split()
+                if len(parts) >= 4: info[parts[2].rstrip(":")] = int(parts[3]) // 1024
+        return info.get("MemTotal"), info.get("MemFree")
+    except Exception:
+        return None, None
+
+def build_numa_prefix(cfg, files):
+    hw = cfg.get("hardware", {})
+    if not hw.get("numa_enabled", True): return "", "disabled"
+    node = int(hw.get("numa_node", 1))
+    tot_mb, _ = get_numa_node_mem_mb(node)
+    model_mb = sum(os.path.getsize(f) for f in files if os.path.exists(f)) // (1024 * 1024)
+    needed_mb = model_mb + int(hw.get("cache_ram_mb", 16384)) + 8192
+    if tot_mb and needed_mb > tot_mb:
+        return f"/usr/bin/numactl --cpunodebind={node} --preferred={node} ", f"preferred={node} ({needed_mb}MB > {tot_mb}MB)"
+    return f"/usr/bin/numactl --cpunodebind={node} --membind={node} ", f"membind={node} ({needed_mb}MB <= {tot_mb or '?'}MB)"
+
+def preload_numa_cache(cfg, files, background=False):
+    hw = cfg.get("hardware", {})
+    if not files or not hw.get("numa_preload_enabled", True): return 0
+    node = int(hw.get("numa_node", 1))
+    tot_mb, _ = get_numa_node_mem_mb(node)
+    total_bytes = sum(os.path.getsize(f) for f in files if os.path.exists(f))
+    if tot_mb and (total_bytes // (1024 * 1024)) > int(tot_mb * 0.85): return 0
+    py_code = (
+        "import os,sys;"
+        "[ (os.posix_fadvise(fd,0,0,getattr(os,'POSIX_FADV_WILLNEED',3)),"
+        "[None for _ in iter(lambda:os.read(fd,8388608),b'')],os.close(fd)) "
+        "for p in sys.argv[1:] if os.path.exists(p) for fd in [os.open(p,os.O_RDONLY)] ]"
+    )
+    cmd = (["/usr/bin/numactl", f"--cpunodebind={node}", f"--membind={node}"] if hw.get("numa_enabled") and os.path.exists("/usr/bin/numactl") else []) + ["python3", "-c", py_code, *files]
+    if background:
+        subprocess.Popen(cmd, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, start_new_session=True)
+    else:
+        subprocess.run(cmd, check=False)
+    return round(total_bytes / (1024 ** 3), 2)
 
 def check_vram_guard(cfg, prof):
     auto = cfg.get("automation", {})
@@ -45,8 +102,20 @@ def main():
     svc_llama, svc_strata = cfg["services"]["llamacpp"], cfg["services"]["strata"]
 
     if not mode:
-        print("Usage: ai-switch <profile> [--no-ide-sync]\n  off -> Stop all AI servers")
-        for p in cfg.get("profiles", []): print(f"  {p['id']:14s} -> {p['desc']}")
+        print("Usage: ai-switch <profile|preload|off> [--no-ide-sync]\n  off              -> Stop all AI servers\n  preload <id|all> -> Warm GGUF weights into NUMA Node RAM cache")
+        for p in cfg.get("profiles", []): print(f"  {p['id']:16s} -> {p['desc']}")
+        sys.exit(0)
+
+    if mode == "preload":
+        target = args[1] if len(args) > 1 else "all"
+        targets = [p for p in cfg.get("profiles", []) if p.get("engine") == "llamacpp" and (target == "all" or p["id"] == target)]
+        if not targets: print(f"No GGUF profile matched: {target}"); sys.exit(1)
+        for p in targets:
+            files = resolve_model_files(cfg, p)
+            if not files: continue
+            t0 = time.perf_counter()
+            gb = preload_numa_cache(cfg, files, background=False)
+            print(f"[NUMA] Preloaded {p['id']} ({gb:.2f} GB, {len(files)} file(s)) in {time.perf_counter()-t0:.2f}s")
         sys.exit(0)
 
     if mode == "off":
@@ -57,8 +126,7 @@ def main():
         sys.exit(0)
 
     prof = profiles.get(mode)
-    if not prof:
-        print(f"Unknown profile: {mode}"); sys.exit(1)
+    if not prof: print(f"Unknown profile: {mode}"); sys.exit(1)
 
     ok, msg = check_vram_guard(cfg, prof)
     if not ok:
@@ -74,19 +142,18 @@ def main():
         time.sleep(3)
         subprocess.run(["systemctl", "is-active", svc_strata])
     else:
-        pat = prof.get("pattern", "")
-        matches = sorted(glob.glob(pat if os.path.isabs(pat) else os.path.join(cfg["paths"]["model_dir"], pat)))
-        if not matches:
-            print(f"Model not found for pattern: {pat}"); sys.exit(1)
+        files = resolve_model_files(cfg, prof)
+        if not files: print(f"Model not found for pattern: {prof.get('pattern', '')}"); sys.exit(1)
         hw = cfg["hardware"]
-        numa = f"/usr/bin/numactl --cpunodebind={hw['numa_node']} --membind={hw['numa_node']} " if hw.get("numa_enabled") else ""
+        numa, numa_info = build_numa_prefix(cfg, files)
+        preload_numa_cache(cfg, files, background=True)
         fa = "-fa on " if hw.get("flash_attn", True) else ""
         user = os.environ.get("SUDO_USER") or os.environ.get("USER") or "florian-knobel"
-        unit = f"[Unit]\nDescription=Local AI Server - {prof['desc']}\nAfter=network.target local-fs.target\nConflicts={svc_strata}.service\n\n[Service]\nType=simple\nUser={user}\nEnvironment=\"GGML_CUDA_ENABLE_UNIFIED_MEMORY=0\"\nExecStart={numa}{cfg['paths']['llama_bin']} -m {matches[0]} --host 127.0.0.1 --port {cfg['ports']['llamacpp']} --jinja -np 1 -ngl 99 --load-mode none --lazy-mode off {fa}--cache-type-k {hw['kv_type']} --cache-type-v {hw['kv_type']} --cache-ram {hw['cache_ram_mb']} --cache-reuse 256 -t {hw['threads']} --slot-save-path {cfg['paths']['cache_dir']} {prof.get('flags', '')}\nRestart=on-failure\nRestartSec=5\n\n[Install]\nWantedBy=multi-user.target\n"
+        unit = f"[Unit]\nDescription=Local AI Server - {prof['desc']}\nAfter=network.target local-fs.target\nConflicts={svc_strata}.service\n\n[Service]\nType=simple\nUser={user}\nEnvironment=\"GGML_CUDA_ENABLE_UNIFIED_MEMORY=0\"\nExecStart={numa}{cfg['paths']['llama_bin']} -m {files[0]} --host 127.0.0.1 --port {cfg['ports']['llamacpp']} --jinja -np 1 -ngl 99 --load-mode none --lazy-mode off {fa}--cache-type-k {hw['kv_type']} --cache-type-v {hw['kv_type']} --cache-ram {hw['cache_ram_mb']} --cache-reuse 256 -t {hw['threads']} --slot-save-path {cfg['paths']['cache_dir']} {prof.get('flags', '')}\nRestart=on-failure\nRestartSec=5\n\n[Install]\nWantedBy=multi-user.target\n"
         subprocess.run(["sudo", "tee", f"/etc/systemd/system/{svc_llama}.service"], input=unit, text=True, stdout=subprocess.DEVNULL, check=True)
         subprocess.run(["sudo", "systemctl", "daemon-reload"], check=True)
         subprocess.run(["sudo", "systemctl", "start", svc_llama], check=True)
-        print(f"[OK] Activated: {prof['desc']} (Port {cfg['ports']['llamacpp']})")
+        print(f"[OK] Activated: {prof['desc']} (Port {cfg['ports']['llamacpp']}, NUMA: {numa_info})")
 
     if "--no-ide-sync" not in flags and cfg.get("ide", {}).get("auto_sync", True):
         print("[IDE] " + sync_all_ides().replace("\n", " | "))

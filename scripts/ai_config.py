@@ -6,7 +6,7 @@ CONFIG_PATH = os.path.join(CONFIG_DIR, "config.json")
 LEGACY_TRAY_CONFIG = os.path.join(CONFIG_DIR, "tray_config.json")
 
 DEFAULT_CONFIG = {
-    "version": "1.2",
+    "version": "1.3",
     "paths": {
         "base_dir": "/mnt/programme/Local_Ai/Basic_Config",
         "model_dir": "/mnt/programme/Local_Ai/models",
@@ -19,7 +19,7 @@ DEFAULT_CONFIG = {
     "ports": {"router": 8085, "llamacpp": 8080, "strata": 8081},
     "services": {"llamacpp": "qwen4", "strata": "qwen4-strata", "router": "ai-router"},
     "hardware": {
-        "numa_enabled": True, "numa_node": 1, "threads": 22,
+        "numa_enabled": True, "numa_node": 1, "numa_preload_enabled": True, "threads": 22,
         "cache_ram_mb": 16384, "kv_type": "q8_0", "flash_attn": True,
         "strata_enabled": True, "idle_timeout_min": 0,
     },
@@ -66,8 +66,8 @@ def load_config():
             cfg = _deep_merge(cfg, raw)
             vmap = {x["id"]: x.get("min_vram_mb", 14000) for x in DEFAULT_CONFIG["profiles"]}
             amap = {x["id"]: x.get("aliases", []) for x in DEFAULT_CONFIG["profiles"]}
-            changed = cfg.get("version") != "1.2"
-            cfg["version"] = "1.2"
+            changed = cfg.get("version") != "1.3"
+            cfg["version"] = "1.3"
             for pr in cfg.get("profiles", []):
                 if "min_vram_mb" not in pr:
                     pr["min_vram_mb"] = vmap.get(pr.get("id"), 14000)
