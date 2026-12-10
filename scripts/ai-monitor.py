@@ -114,7 +114,7 @@ if __name__ == "__main__":
                 ["nvidia-smi", "--query-gpu=utilization.gpu,memory.used,temperature.gpu,power.draw", "--format=csv,noheader,nounits"], text=True
             ).strip()
             parts = [x.strip() for x in gpu.split(",")]
-            gpu_util, mem_mb, temp_c, watts = int(parts[0]), int(float(parts[1])), int(parts[2]), float(parts[3])
+            gpu_util, mem_mb, temp_c, watts = int(float(parts[0])), int(float(parts[1])), int(float(parts[2])), float(parts[3])
             r_stat = fetch_json(f"http://localhost:{p_router}/v1/status")
             emb_tag = " | Emb: ON" if (r_stat and r_stat.get("embedding_active")) else ""
             r_str = (f"Model: {r_stat.get('active_model') or 'none'} | Req: {r_stat.get('active_requests', 0)}{emb_tag}" if r_stat else "Router: offline")
