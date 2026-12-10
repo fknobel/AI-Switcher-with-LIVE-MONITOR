@@ -34,6 +34,11 @@ ai-switch off` or idle timeout.
 * **Desktop System-Tray & Live Terminal Monitor (`ai-tray.py` & `ai-monitor.py`):** Dynamic SVG taskbar badges, 2s live polling, and a 0.8s CLI dashboard for GPU metrics, token totals, and KV-cache hit rates.
 * **Automated Pre-Release Test Suite (`tests/test_release_suite.py`):** Verifies Python syntax, v1.5 config migration, single/multi-socket topology detection, smart auto-code/context routing, KV-cache slot snapshots, and CPU embedding worker, VRAM guard logic, GPU power hooks, router auto-switching, IDE sync, and log-rotation telemetry.
 
+* **Portable Hardware Topology Detection (`ai_config.py`):** Auto-detects single-socket desktops vs. multi-socket NUMA workstations, PCI-attached GPU nodes, and RAM/VRAM limits — safely bypassing `numactl` on single-socket systems.
+* **Smart Task & Proactive Context Auto-Routing (`ai-router.py`):** Exposes virtual `auto-code` routing (fast vs. deep profile selection) and escalates oversized prompts to `long_context_profile` before hitting context limits.
+* **KV-Cache Slot Snapshots & Zero-VRAM CPU Embeddings (`ai-switch`):** Saves/restores `llama.cpp` slot 0 states with LRU pruning and runs an isolated CPU embedding worker (`Port 8082`) on the background NUMA node (or single-socket CPU) for `/v1/embeddings`.
+* **NUMA Locality / UMA Monitor, `Tok/W` Efficiency & 1-Click Workflow Presets:** Live NUMA hit-rate & `Tok/W` tracking in `ai-monitor.py`, session `Wh` / `Tok/Wh` analytics in `ai_logs_view.py`, and combined `Coding` / `Deep Research` / `Gaming` presets in `ai-tray.py`.
+
 ## Reference Benchmarks (RTX 3090 24 GB @ 330W / 1800 MHz / P0 Mem)
 
 | Profile | Engine | Quantization | Context | Prompt Prefill (PP) | Sustained TG | Peak TG (MTP) |
