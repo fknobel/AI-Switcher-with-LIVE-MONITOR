@@ -85,9 +85,18 @@ def start_embedding_service(cfg):
     numa, numa_info = build_bg_numa_prefix(cfg)
     user = os.environ.get("SUDO_USER") or os.environ.get("USER") or "florian-knobel"
     unit = f"[Unit]\nDescription=Local AI CPU Embedding Worker\nAfter=network.target local-fs.target\n\n[Service]\nType=simple\nUser={user}\nExecStart={numa}{cfg["paths"]["llama_bin"]} -m {model_path} --host 127.0.0.1 --port {port_emb} --embedding --pooling mean --cont-batching -np {slots} -b {ubatch} -ub {ubatch} -ngl 0 -c {ctx} -t {threads}\nStartLimitIntervalSec=30\nStartLimitBurst=2\nRestart=on-failure\nRestartSec=3\n\n[Install]\nWantedBy=multi-user.target\n"
-    subprocess.run(["sudo", "tee", f"/etc/systemd/system/{svc_emb}.service"], input=unit, text=True, stdout=subprocess.DEVNULL, check=True)
-    subprocess.run(["sudo", "systemctl", "daemon-reload"], check=True)
-    subprocess.run(["sudo", "systemctl", "start", svc_emb], check=True)
+    unit_path = f"/etc/systemd/system/{svc_emb}.service"
+    sudo_prefix = ["sudo"] if sys.stdin.isatty() else ["sudo", "-n"]
+    existing = __import__("pathlib").Path(unit_path).read_text(encoding="utf-8") if os.path.exists(unit_path) else ""
+    try:
+        if existing != unit:
+            subprocess.run(sudo_prefix + ["tee", unit_path], input=unit, text=True, stdout=subprocess.DEVNULL, check=True)
+            subprocess.run(sudo_prefix + ["systemctl", "daemon-reload"], check=True)
+        elif subprocess.run(["systemctl", "is-active", "--quiet", svc_emb]).returncode == 0:
+            return True, f"Embedding worker already running ({os.path.basename(model_path)}, Port {port_emb}, NUMA: {numa_info})"
+        subprocess.run(sudo_prefix + ["systemctl", "start", svc_emb], check=True)
+    except subprocess.CalledProcessError:
+        return False, f"Non-interactive sudo failed for {svc_emb}; run 'ai-switch embed-on' once or configure NOPASSWD."
     return True, f"Embedding worker started ({os.path.basename(model_path)}, Port {port_emb}, NUMA: {numa_info})"
 
 def build_numa_prefix(cfg, files):
