@@ -1,4 +1,4 @@
-# AI-Switcher with LIVE-MONITOR (`v1.8`)
+# AI-Switcher with LIVE-MONITOR (`v1.9`)
 
 A lightweight, zero-overhead **Local AI Model Switcher, Smart Auto-Switching Reverse-Proxy Router, System-Tray Applet, Modern GTK3 Control Center, VS Code Auto-Configurator, and Real-Time Terminal Monitor** built and tested on **Ubuntu 26.04 LTS** for Linux workstations running **llama.cpp** and **Strata Engine** side by side.
 
@@ -6,7 +6,7 @@ Designed and battle-tested on an **HP Z840 Dual-Xeon Workstation** with **256 GB
 
 ## Visual Preview
 
-### System Tray & Workflow Presets (`ai-tray.py` v1.8)
+### System Tray & Workflow Presets (`ai-tray.py` v1.9)
 ![System Tray Menu](docs/images/tray_menu.png)
 
 ### Dark-Card Control Center (`ai_settings_gui.py`)
@@ -57,7 +57,7 @@ ai-switch preload gemma4            # Pre-warm GGUF weights into local RAM page 
 ai-switch embed-on                  # Start zero-VRAM CPU embedding worker (Port 8082)
 ai-switch off                       # Stop all AI services, save KV slot & free 24 GB VRAM
 python3 scripts/ai-monitor.py       # Launch terminal live monitor
-python3 tests/test_release_suite.py # Run 25/25 automated verification tests
+python3 tests/test_release_suite.py # Run 26/26 automated verification tests
 ```
 
 ### Troubleshooting: VRAM Overflow (CUDA OOM) & Start/Stop Behavior
@@ -68,6 +68,11 @@ python3 tests/test_release_suite.py # Run 25/25 automated verification tests
 ## License
 
 Released under the [MIT License](LICENSE).
+
+### What's New in v1.9 (Stability & Single-Instance Tray)
+- **Tray Single-Instance Guard (`fcntl.flock`):** `ai-tray.py` now acquires an exclusive lock (`$XDG_RUNTIME_DIR/ai-tray-<uid>.lock`, `/tmp` fallback) at startup; a second launch exits immediately instead of spawning a duplicate tray icon.
+- **Installer Autostart Cleanup:** `install.sh` removes stale duplicate autostart entries (`ai-tray.desktop` / `rtx-linux-tray.desktop`) from `~/.config/autostart/` before writing the canonical desktop file.
+- **Regression Test:** `tests/test_release_suite.py` gains `test_26` verifying lock acquisition, duplicate refusal, and release (26/26 tests).
 
 ### What's New in v1.8 (Performance & I/O Tuning)
 - **Parallel NUMA Preloader & `mincore` Residency Skip:** Multi-threaded shard preloading (`preload_workers`) with `POSIX_FADV_WILLNEED` + `POSIX_FADV_SEQUENTIAL` and instant skip when pages are already cached.

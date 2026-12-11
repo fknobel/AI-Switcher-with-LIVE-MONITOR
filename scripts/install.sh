@@ -11,6 +11,8 @@ echo "$USER ALL=(ALL) NOPASSWD: /usr/local/bin/ai-switch" | sudo tee /etc/sudoer
 sudo chmod 0440 /etc/sudoers.d/ai-switch
 
 mkdir -p ~/.config/autostart
+# Remove stale duplicate tray autostart entries (legacy ai-tray vs rtx-linux-tray naming)
+rm -f ~/.config/autostart/ai-tray.desktop ~/.config/autostart/rtx-linux-tray.desktop
 cat << DESK > ~/.config/autostart/rtx-linux-tray.desktop
 [Desktop Entry]
 Type=Application

@@ -1,7 +1,8 @@
 #!/usr/bin/env python3
 """
-Automated pre-release test suite for AI-Switcher and RTX Linux Tray (v1.4).
-Covers syntax, portable single/multi-socket topology, VRAM guard, smart routing, and slot caching.
+Automated pre-release test suite for AI-Switcher and RTX Linux Tray (v1.9).
+Covers syntax, portable single/multi-socket topology, VRAM guard, smart routing,
+slot caching, and tray single-instance locking.
 """
 import os, sys, json, tempfile, unittest, threading, urllib.request, py_compile
 from unittest import mock
@@ -310,6 +311,38 @@ class TestReleaseSuite(unittest.TestCase):
             self.assertTrue(sw.check_service_oom("qwen4"))
         with mock.patch("subprocess.call", return_value=1):
             self.assertFalse(sw.check_service_oom("qwen4"))
+
+    def test_26_v19_tray_single_instance_lock(self):
+        """Second tray instance must fail to acquire the flock while the first holds it."""
+        tray_p = os.path.join(BASE_DIR, "ai-tray.py")
+        py_compile.compile(tray_p, doraise=True)
+        # Stub the GTK/Ayatana stack so the tray module imports headlessly.
+        fake_gi = mock.MagicMock()
+        fake_repo = mock.MagicMock()
+        fake_gi.repository = fake_repo
+        with mock.patch.dict(sys.modules, {
+            "gi": fake_gi,
+            "gi.repository": fake_repo,
+            "ai_settings_gui": mock.MagicMock(),
+        }):
+            tray = load_mod("ai_tray_v19", tray_p)
+        with tempfile.TemporaryDirectory() as td:
+            # Lock path resolves inside $XDG_RUNTIME_DIR when set ...
+            with mock.patch.dict(os.environ, {"XDG_RUNTIME_DIR": td}):
+                self.assertEqual(tray.get_lock_path(), os.path.join(td, f"ai-tray-{os.getuid()}.lock"))
+            # ... and falls back to /tmp when unset or invalid.
+            with mock.patch.dict(os.environ, {"XDG_RUNTIME_DIR": ""}):
+                self.assertEqual(tray.get_lock_path(), f"/tmp/ai-tray-{os.getuid()}.lock")
+            lock_p = os.path.join(td, "test-tray.lock")
+            fd1 = tray.acquire_single_instance_lock(lock_p)
+            self.assertIsNotNone(fd1, "first instance must acquire the lock")
+            # While fd1 is held, a second acquisition must be refused (no duplicate tray icon).
+            self.assertIsNone(tray.acquire_single_instance_lock(lock_p))
+            os.close(fd1)
+            # After release, a new instance can acquire the lock again.
+            fd3 = tray.acquire_single_instance_lock(lock_p)
+            self.assertIsNotNone(fd3)
+            os.close(fd3)
 
 if __name__ == "__main__":
     unittest.main(verbosity=2)

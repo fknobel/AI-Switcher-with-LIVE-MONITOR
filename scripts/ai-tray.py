@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-import os, re, time, json, urllib.request, subprocess, threading, gi
+import os, re, sys, time, json, fcntl, urllib.request, subprocess, threading, gi
 gi.require_version("Gtk", "3.0")
 gi.require_version("AyatanaAppIndicator3", "0.1")
 from gi.repository import Gtk, GLib, AyatanaAppIndicator3
@@ -8,6 +8,33 @@ import importlib, ai_settings_gui
 def open_settings_dialog(on_saved=None):
     importlib.reload(ai_settings_gui)
     ai_settings_gui.open_settings_dialog(on_saved=on_saved)
+
+LOCK_NAME = f"ai-tray-{os.getuid()}.lock"
+
+def get_lock_path():
+    """Resolve the single-instance lock path ($XDG_RUNTIME_DIR preferred, /tmp fallback)."""
+    xdg = os.environ.get("XDG_RUNTIME_DIR", "")
+    base = xdg if xdg and os.path.isdir(xdg) else "/tmp"
+    return os.path.join(base, LOCK_NAME)
+
+def acquire_single_instance_lock(lock_path=None):
+    """Acquire an exclusive non-blocking flock for the lifetime of this process.
+
+    Returns the open file descriptor on success, or None when another tray
+    instance already holds the lock. The caller must then exit immediately
+    so no duplicate tray icon is spawned.
+    """
+    path = lock_path or get_lock_path()
+    try:
+        fd = os.open(path, os.O_CREAT | os.O_RDWR, 0o600)
+    except OSError:
+        return None
+    try:
+        fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+    except OSError:
+        os.close(fd)
+        return None
+    return fd
 
 RE_STRATA = re.compile(r'prompt (\d+) tokens = (\d+) reused \+ (\d+) read in (\d+) ms \((\d+(?:\.\d+)?) tok/s\),\s*(\d+) generated in (\d+) ms \((\d+(?:\.\d+)?) tok/s\)')
 
@@ -243,5 +270,11 @@ class AITrayApp:
         return True
 
 if __name__ == "__main__":
+    # Single-instance guard: hold the flock for the whole process lifetime so a
+    # second launch (autostart + manual start, duplicate .desktop entries) exits
+    # immediately instead of spawning a second tray icon.
+    _tray_lock_fd = acquire_single_instance_lock()
+    if _tray_lock_fd is None:
+        sys.exit(0)
     AITrayApp()
     Gtk.main()
