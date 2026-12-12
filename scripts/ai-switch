@@ -84,7 +84,7 @@ def start_embedding_service(cfg):
     slots = int(emb.get("parallel_slots", 4))
     numa, numa_info = build_bg_numa_prefix(cfg)
     user = os.environ.get("SUDO_USER") or os.environ.get("USER") or "florian-knobel"
-    unit = f"[Unit]\nDescription=Local AI CPU Embedding Worker\nAfter=network.target local-fs.target\n\n[Service]\nType=simple\nUser={user}\nExecStart={numa}{cfg["paths"]["llama_bin"]} -m {model_path} --host 127.0.0.1 --port {port_emb} --embedding --pooling mean --cont-batching -np {slots} -b {ubatch} -ub {ubatch} -ngl 0 -c {ctx} -t {threads}\nStartLimitIntervalSec=30\nStartLimitBurst=2\nRestart=on-failure\nRestartSec=3\n\n[Install]\nWantedBy=multi-user.target\n"
+    unit = f"[Unit]\nDescription=Local AI CPU Embedding Worker\nAfter=network.target local-fs.target\nStartLimitIntervalSec=30\nStartLimitBurst=2\n\n[Service]\nType=simple\nUser={user}\nExecStart={numa}{cfg["paths"]["llama_bin"]} -m {model_path} --host 127.0.0.1 --port {port_emb} --embedding --pooling mean --cont-batching -np {slots} -b {ubatch} -ub {ubatch} -ngl 0 -c {ctx} -t {threads}\nRestart=on-failure\nRestartSec=3\n\n[Install]\nWantedBy=multi-user.target\n"
     unit_path = f"/etc/systemd/system/{svc_emb}.service"
     sudo_prefix = ["sudo"] if sys.stdin.isatty() else ["sudo", "-n"]
     existing = __import__("pathlib").Path(unit_path).read_text(encoding="utf-8") if os.path.exists(unit_path) else ""
@@ -207,11 +207,26 @@ def save_slot_cache(cfg):
     if not active_id: return False
     os.makedirs(get_slot_cache_dir(cfg), exist_ok=True)
     port = cfg["ports"]["llamacpp"]
+    slot_file = os.path.join(get_slot_cache_dir(cfg), f"{active_id}.bin")
     payload = json.dumps({"filename": f"{active_id}.bin"}).encode("utf-8")
     try:
         req = urllib.request.Request(f"http://127.0.0.1:{port}/slots/0?action=save", data=payload, headers={"Content-Type": "application/json"}, method="POST")
         with urllib.request.urlopen(req, timeout=8) as r:
             ok = (r.status == 200)
+            body = r.read()
+        # Empty-slot guard (fix04): header-only snapshots (n_saved == 0, or
+        # unknown token count with < 4 KiB on disk) carry no KV state —
+        # drop them instead of caching junk that restores to nothing.
+        n_saved = -1
+        try:
+            n_saved = int(json.loads(body).get("n_saved", -1))
+        except Exception:
+            pass
+        if ok and os.path.exists(slot_file):
+            if n_saved == 0 or (n_saved < 0 and os.path.getsize(slot_file) < 4096):
+                os.remove(slot_file)
+                print("[CACHE] Slot 0 was empty - no snapshot kept.")
+                ok = False
         prune_slot_cache(cfg)
         return ok
     except Exception:

@@ -87,12 +87,15 @@ def detect_hardware_topology():
     }
 
 
+CONFIG_VERSION = "1.10"
+
+
 def _build_default_config():
     """Build default configuration adapted to the detected host hardware."""
     topo = detect_hardware_topology()
     rec_cache_ram = min(16384, max(2048, topo["total_ram_mb"] // 8))
     return {
-        "version": "1.9",
+        "version": CONFIG_VERSION,
         "paths": {
             "base_dir": "/mnt/programme/Local_Ai/Basic_Config",
             "model_dir": "/mnt/programme/Local_Ai/models",
@@ -181,8 +184,8 @@ def load_config():
             vmap = {x["id"]: x.get("min_vram_mb", 14000) for x in def_profs}
             amap = {x["id"]: x.get("aliases", []) for x in def_profs}
             cmap = {x["id"]: x.get("max_context", 32768) for x in def_profs}
-            changed = cfg.get("version") != "1.5"
-            cfg["version"] = "1.5"
+            changed = cfg.get("version") != CONFIG_VERSION
+            cfg["version"] = CONFIG_VERSION
             for pr in cfg.get("profiles", []):
                 if "min_vram_mb" not in pr:
                     pr["min_vram_mb"] = vmap.get(pr.get("id"), 14000)
