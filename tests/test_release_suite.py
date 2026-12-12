@@ -34,7 +34,7 @@ class TestReleaseSuite(unittest.TestCase):
 
     def test_02_config_v1_schema(self):
         cfg = ai_config.load_config()
-        self.assertEqual(cfg.get("version"), "1.5")
+        self.assertEqual(cfg.get("version"), "1.9")
         self.assertIn("automation", cfg)
         self.assertTrue(len(cfg["profiles"]) >= 5)
         self.assertTrue(all("min_vram_mb" in p and "max_context" in p for p in cfg["profiles"]))
