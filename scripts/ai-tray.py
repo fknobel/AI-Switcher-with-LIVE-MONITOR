@@ -152,22 +152,24 @@ class AITrayApp:
         self.switching = True
         self.ind.set_icon_full(ensure_svg(self.cfg["paths"]["icons_dir"], "...", "#f59e0b"), "Preset")
         def worker():
-            cfg = load_config()
-            auto = cfg.get("automation", {})
-            if preset_name == "coding":
-                subprocess.run(["/usr/local/bin/ai-switch", auto.get("fast_profile", "qwen4-strata")])
-                subprocess.run(["/usr/local/bin/ai-switch", "embed-on"], stderr=subprocess.DEVNULL)
-            elif preset_name == "research":
-                subprocess.run(["/usr/local/bin/ai-switch", auto.get("deep_profile", "gemma4-31b")])
-                subprocess.run(["/usr/local/bin/ai-switch", "embed-on"], stderr=subprocess.DEVNULL)
-            elif preset_name == "gaming":
-                subprocess.run(["/usr/local/bin/ai-switch", "off"])
-                helper = cfg.get("paths", {}).get("gpu_helper", "/usr/local/bin/gpu-tray-helper")
-                if os.path.exists(helper):
-                    subprocess.run(["sudo", "-n", helper, "game"], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
-            self.llama_samples.clear()
-            self.switching = False
-            GLib.idle_add(self.update_status)
+            try:
+                cfg = load_config()
+                auto = cfg.get("automation", {})
+                if preset_name == "coding":
+                    subprocess.run([sys.executable, "/usr/local/bin/ai-switch", auto.get("fast_profile", "qwen4-strata")])
+                    subprocess.run([sys.executable, "/usr/local/bin/ai-switch", "embed-on"], stderr=subprocess.DEVNULL)
+                elif preset_name == "research":
+                    subprocess.run([sys.executable, "/usr/local/bin/ai-switch", auto.get("deep_profile", "gemma4-31b")])
+                    subprocess.run([sys.executable, "/usr/local/bin/ai-switch", "embed-on"], stderr=subprocess.DEVNULL)
+                elif preset_name == "gaming":
+                    subprocess.run([sys.executable, "/usr/local/bin/ai-switch", "off"])
+                    helper = cfg.get("paths", {}).get("gpu_helper", "/usr/local/bin/gpu-tray-helper")
+                    if os.path.exists(helper):
+                        subprocess.run(["sudo", "-n", helper, "game"], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+            finally:
+                self.llama_samples.clear()
+                self.switching = False
+                GLib.idle_add(self.update_status)
         threading.Thread(target=worker, daemon=True).start()
 
     def on_switch(self, _w, mode, badge):
@@ -175,10 +177,12 @@ class AITrayApp:
         self.switching = True
         self.ind.set_icon_full(ensure_svg(self.cfg["paths"]["icons_dir"], "...", "#f59e0b"), "Switching")
         def worker():
-            subprocess.run(["/usr/local/bin/ai-switch", mode])
-            self.llama_samples.clear()
-            self.switching = False
-            GLib.idle_add(self.update_status)
+            try:
+                subprocess.run([sys.executable, "/usr/local/bin/ai-switch", mode])
+            finally:
+                self.llama_samples.clear()
+                self.switching = False
+                GLib.idle_add(self.update_status)
         threading.Thread(target=worker, daemon=True).start()
 
     def on_toggle_log(self, widget):

@@ -1,4 +1,4 @@
-# AI-Switcher with LIVE-MONITOR (`v1.9`)
+# AI-Switcher with LIVE-MONITOR (`v1.10`)
 
 A lightweight, zero-overhead **Local AI Model Switcher, Smart Auto-Switching Reverse-Proxy Router, System-Tray Applet, Modern GTK3 Control Center, VS Code Auto-Configurator, and Real-Time Terminal Monitor** built and tested on **Ubuntu 26.04 LTS** for Linux workstations running **llama.cpp** and **Strata Engine** side by side.
 
@@ -68,6 +68,12 @@ python3 tests/test_release_suite.py # Run 26/26 automated verification tests
 ## License
 
 Released under the [MIT License](LICENSE).
+
+### What's New in v1.10 (Live-Audit Stability Fixes)
+- **Config Version Regression Guard (`ai_config.py`):** `CONFIG_VERSION` is now a single source of truth; config migration no longer downgrades current configs to the legacy `"1.5"` stamp — a stale tray process reloading every 2 s used to flip every rewritten config back to `"1.5"` forever.
+- **Embedding Unit `StartLimit` Placement (`ai-switch`):** generated `ai-embedding.service` units now put `StartLimitIntervalSec` / `StartLimitBurst` in `[Unit]` where systemd reads them; the previous `[Service]` placement was ignored with an "Unknown key" journal warning and left restart limiting ineffective.
+- **Slot-Cache Empty-Slot Guard (`ai-switch`):** `save_slot_cache()` drops header-only snapshots (`n_saved == 0`, or unknown token count with < 4 KiB written) instead of caching junk files that restore to nothing; a persistent on-disk `slot_cache_dir` is recommended over tmpfs (which loses snapshots on reboot).
+- **Tray Switching-State Hardening (`ai-tray.py`):** `ai-switch` is now spawned via `sys.executable` (works even when the exec bit is missing) and the worker clears the switching flag in a `finally` block — a spawn failure can no longer wedge the tray icon in the orange "Switching" state.
 
 ### What's New in v1.9 (Stability & Single-Instance Tray)
 - **Tray Single-Instance Guard (`fcntl.flock`):** `ai-tray.py` now acquires an exclusive lock (`$XDG_RUNTIME_DIR/ai-tray-<uid>.lock`, `/tmp` fallback) at startup; a second launch exits immediately instead of spawning a duplicate tray icon.
