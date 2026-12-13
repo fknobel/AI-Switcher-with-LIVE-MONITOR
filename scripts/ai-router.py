@@ -216,15 +216,155 @@ def idle_watchdog():
 
 class RouterHandler(http.server.BaseHTTPRequestHandler):
     """HTTP request handler providing unified model endpoints, auto-switching, and streaming proxy."""
-    def do_GET(self): self.forward("GET")
+    def do_GET(self):
+        if self.path.startswith("/ideogram-out/"):
+            import os
+            fname = os.path.basename(self.path.split("?", 1)[0])
+            fpath = os.path.join("/mnt/programme/Local_Ai/ideogram-comfy/ComfyUI/output", fname)
+            if os.path.isfile(fpath):
+                data = open(fpath, "rb").read()
+                self.send_response(200)
+                self.send_header("Content-Type", "image/png")
+                self.send_header("Content-Length", str(len(data)))
+                self.end_headers()
+                self.wfile.write(data)
+                return
+        self.forward("GET")
     def do_POST(self):
+        # --- IDEOGRAM /v1/images/edits & CHAT-EDIT HOOK ---
+        if self.path.rstrip("/") == "/v1/images/edits":
+            import base64, subprocess, time, tempfile, os, email
+            length = int(self.headers.get("Content-Length", 0))
+            raw_body = self.rfile.read(length) if length else b""
+            ct = self.headers.get("Content-Type", "")
+            prompt, img_bytes, size = "", None, "1024x1024"
+            if "multipart/form-data" in ct:
+                msg = email.message_from_bytes(b"Content-Type: " + ct.encode() + b"\r\n\r\n" + raw_body)
+                for part in msg.walk():
+                    cd = part.get("Content-Disposition", "")
+                    if 'name="prompt"' in cd:
+                        prompt = part.get_payload(decode=True).decode("utf-8", errors="ignore").strip()
+                    elif 'name="size"' in cd:
+                        size = part.get_payload(decode=True).decode("utf-8", errors="ignore").strip()
+                    elif 'name="image"' in cd or 'name="image[]"' in cd:
+                        if img_bytes is None:
+                            img_bytes = part.get_payload(decode=True)
+            else:
+                body = json.loads(raw_body.decode("utf-8")) if raw_body else {}
+                prompt = body.get("prompt", "")
+                size = body.get("size", "2048x2048")
+                b64_in = body.get("image", "")
+                if b64_in:
+                    img_bytes = base64.b64decode(b64_in.split(",", 1)[-1])
+            try:
+                w, h = [max(256, (int(x) // 16) * 16) for x in size.lower().split("x")]
+            except Exception:
+                w, h = 1024, 1024
+            src_png = tempfile.mktemp(prefix="ideogram_src_", suffix=".png")
+            out_png = tempfile.mktemp(prefix="ideogram_edit_", suffix=".png")
+            try:
+                cmd = ["ideogram-gen", prompt, "-W", str(w), "-H", str(h), "-o", out_png, "--idle-timeout", "300"]
+                if img_bytes:
+                    open(src_png, "wb").write(img_bytes)
+                    cmd.extend(["-r", src_png])
+                subprocess.run(cmd, check=True, timeout=660)
+                raw = open(out_png, "rb").read()
+                out = json.dumps({"created": int(time.time()), "data": [{"b64_json": base64.b64encode(raw).decode("ascii")}]}).encode("utf-8")
+                self.send_response(200)
+                self.send_header("Content-Type", "application/json")
+                self.send_header("Content-Length", str(len(out)))
+                self.end_headers()
+                self.wfile.write(out)
+            except Exception as e:
+                err = json.dumps({"error": {"message": str(e)}}).encode("utf-8")
+                self.send_response(500)
+                self.send_header("Content-Type", "application/json")
+                self.send_header("Content-Length", str(len(err)))
+                self.end_headers()
+                self.wfile.write(err)
+            finally:
+                for f in (src_png, out_png):
+                    if os.path.exists(f): os.remove(f)
+            return
+
+        if self.path.rstrip("/") == "/v1/chat/completions":
+            length = int(self.headers.get("Content-Length", 0))
+            raw_body = self.rfile.read(length) if length else b""
+            try:
+                rj = json.loads(raw_body.decode("utf-8"))
+                msgs = rj.get("messages", [])
+                last_user = next((m for m in reversed(msgs) if m.get("role") == "user"), {})
+                c = last_user.get("content", "")
+                img_urls, t_parts = [], []
+                if isinstance(c, list):
+                    for part in c:
+                        if part.get("type") == "text": t_parts.append(part.get("text", ""))
+                        elif part.get("type") == "image_url": img_urls.append(part.get("image_url", {}).get("url", ""))
+                else:
+                    t_parts.append(str(c))
+                user_txt = " ".join(t_parts).strip()
+                is_task = user_txt.startswith("### Task:")
+                if img_urls and not is_task and (user_txt.lower().startswith("/edit") or rj.get("model") in ("ideogram-4.6", "qwen4-strata", "auto-code")):
+                    import base64, subprocess, time, tempfile, os, shutil
+                    import re as _re
+                    clean_prompt = _re.sub(r"<attached_files>.*?</attached_files>", "", user_txt, flags=_re.DOTALL).strip()
+                    if clean_prompt.lower().startswith("/edit"):
+                        clean_prompt = clean_prompt[5:].strip()
+                    src_files = []
+                    out_name = f"edit_{int(time.time())}.png"
+                    out_png = os.path.join("/mnt/programme/Local_Ai/ideogram-comfy/ComfyUI/output", out_name)
+                    try:
+                        cmd = ["ideogram-gen", clean_prompt or "Edit image as requested", "-o", out_png, "--idle-timeout", "300"]
+                        for u in img_urls[-2:]:
+                            if u.startswith("data:image") and "," in u:
+                                sp = tempfile.mktemp(prefix="ideogram_ref_", suffix=".png")
+                                open(sp, "wb").write(base64.b64decode(u.split(",", 1)[1]))
+                                src_files.append(sp)
+                                cmd.extend(["-r", sp])
+                        subprocess.run(cmd, check=True, timeout=660)
+                        img_url = "http://127.0.0.1:" + f"8085/ideogram-out/{out_name}"
+                        md_reply = f"![Ideogram 4.6 Edit]({img_url})"
+                        cid = f"chatcmpl-{int(time.time())}"
+                        if rj.get("stream"):
+                            c1 = json.dumps({"id": cid, "object": "chat.completion.chunk", "created": int(time.time()), "model": "ideogram-4.6", "choices": [{"index": 0, "delta": {"role": "assistant", "content": md_reply}, "finish_reason": None}]})
+                            c2 = json.dumps({"id": cid, "object": "chat.completion.chunk", "created": int(time.time()), "model": "ideogram-4.6", "choices": [{"index": 0, "delta": {}, "finish_reason": "stop"}]})
+                            sse = f"data: {c1}\n\ndata: {c2}\n\ndata: [DONE]\n\n".encode("utf-8")
+                            self.send_response(200)
+                            self.send_header("Content-Type", "text/event-stream; charset=utf-8")
+                            self.send_header("Cache-Control", "no-cache")
+                            self.send_header("Content-Length", str(len(sse)))
+                            self.end_headers()
+                            self.wfile.write(sse)
+                        else:
+                            resp_obj = {"id": cid, "object": "chat.completion", "created": int(time.time()), "model": "ideogram-4.6", "choices": [{"index": 0, "message": {"role": "assistant", "content": md_reply}, "finish_reason": "stop"}]}
+                            out = json.dumps(resp_obj).encode("utf-8")
+                            self.send_response(200)
+                            self.send_header("Content-Type", "application/json")
+                            self.send_header("Content-Length", str(len(out)))
+                            self.end_headers()
+                            self.wfile.write(out)
+                    finally:
+                        for f in src_files:
+                            if os.path.exists(f): os.remove(f)
+                    return
+                # Für alle normalen Text-/Task-Requests an Strata: image_url-Blöcke entfernen, damit kein 400 entsteht
+                for m in msgs:
+                    if isinstance(m.get("content"), list):
+                        m["content"] = " ".join(p.get("text", "") for p in m["content"] if p.get("type") == "text").strip() or "[Image attached]"
+                raw_body = json.dumps(rj).encode("utf-8")
+            except Exception as e:
+                print(f"[IDEOGRAM-CHAT-ERR] {e}", flush=True)
+            import io
+            self.rfile = io.BytesIO(raw_body)
+            self.headers["Content-Length"] = str(len(raw_body))
+
         # --- IDEOGRAM /v1/images/generations HOOK ---
         if self.path.rstrip("/") == "/v1/images/generations":
             import base64, subprocess, time, tempfile, os
             length = int(self.headers.get("Content-Length", 0))
             body = json.loads(self.rfile.read(length).decode("utf-8")) if length else {}
             prompt = body.get("prompt", "")
-            size = body.get("size", "1024x1024")
+            size = body.get("size", "2048x2048")
             resp_fmt = body.get("response_format", "b64_json")
             try:
                 w, h = [int(x) for x in size.lower().split("x")]
@@ -233,7 +373,7 @@ class RouterHandler(http.server.BaseHTTPRequestHandler):
                 w, h = 1024, 1024
             tmp_png = tempfile.mktemp(prefix="ideogram_api_", suffix=".png")
             try:
-                subprocess.run(["ideogram-gen", prompt, "-W", str(w), "-H", str(h), "-o", tmp_png, "--idle-timeout", "300"], check=True, timeout=240)
+                subprocess.run(["ideogram-gen", prompt, "-W", str(w), "-H", str(h), "-o", tmp_png, "--idle-timeout", "300"], check=True, timeout=660)
                 with open(tmp_png, "rb") as f:
                     raw = f.read()
                 item = {"b64_json": base64.b64encode(raw).decode("ascii")} if resp_fmt == "b64_json" else {"url": f"file://{tmp_png}"}

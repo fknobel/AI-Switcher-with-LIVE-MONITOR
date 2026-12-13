@@ -358,7 +358,7 @@ def main():
             f"[Service]\nType=simple\nUser={user}\nWorkingDirectory={comfy_root}/ComfyUI\n"
             f"Environment=\"HF_HOME={comfy_root}/hf-cache\"\n"
             f"ExecStart={numa_pfx}{comfy_root}/venv/bin/python {comfy_root}/ComfyUI/main.py "
-            f"--listen 127.0.0.1 --port {port_c} --bf16-vae\n"
+            f"--listen 127.0.0.1 --port {port_c} --fp16-vae --reserve-vram 0.5\n"
             f"Restart=on-failure\nRestartSec=5\n\n[Install]\nWantedBy=multi-user.target\n"
         )
         subprocess.run(["sudo", "tee", f"/etc/systemd/system/{svc_comfy}.service"], input=unit, text=True, stdout=subprocess.DEVNULL, check=True)

@@ -136,7 +136,7 @@ def build_wf(prompt, w, h, seed, prefix, refs=None):
         wf["12"]["inputs"]["conditioning"] = cond
     return wf
 
-def run_comfy(wf, timeout=180):
+def run_comfy(wf, timeout=600):
     req = urllib.request.Request(f"{COMFY_BASE}/prompt", data=json.dumps({"prompt": wf, "client_id": str(uuid.uuid4())}).encode(), headers={"Content-Type": "application/json"}, method="POST")
     with urllib.request.urlopen(req, timeout=15) as r:
         pid = json.loads(r.read().decode())["prompt_id"]
@@ -159,8 +159,8 @@ def run_comfy(wf, timeout=180):
 def main():
     ap = argparse.ArgumentParser(description="Ideogram 4.6 Hybrid CLI")
     ap.add_argument("prompt", nargs="?", default="")
-    ap.add_argument("-W", "--width", type=int, default=1024)
-    ap.add_argument("-H", "--height", type=int, default=1024)
+    ap.add_argument("-W", "--width", type=int, default=2048)
+    ap.add_argument("-H", "--height", type=int, default=2048)
     ap.add_argument("-s", "--seed", type=int, default=None)
     ap.add_argument("-r", "--ref", action="append", default=[])
     ap.add_argument("-o", "--out", default=None)
