@@ -1,9 +1,14 @@
-# AI-Switcher with LIVE-MONITOR (`v1.20.1`)
+# AI-Switcher with LIVE-MONITOR (`v1.20.2`)
 
 A lightweight, zero-overhead **Local AI Model Switcher, Smart Auto-Switching Reverse-Proxy Router, System-Tray Applet, Modern GTK3 Control Center, VS Code Auto-Configurator, and Real-Time Terminal Monitor** built and tested on **Ubuntu 26.04 LTS** for Linux workstations running **llama.cpp** and **Strata Engine** side by side.
 
 Designed and battle-tested on an **HP Z840 Dual-Xeon Workstation** with **256 GB ECC RAM** and an **NVIDIA RTX 3090 (24 GB VRAM)** for seamless agentic coding workflows (VS Code / Cline / Continue) at **210–350+ tokens/sec** — while remaining fully portable and auto-configured for any **single-socket or multi-socket** Linux GPU workstation.
 
+
+## What's New in v1.20.2 (Live-Monitor Ideogram Visibility)
+
+- **Live-Monitor v1.21 committed** (was working-tree-only): new `Ideogram 4.6: ComfyUI ON/OFF` status line with on-demand session tracking (`RUNNING (Ns)` / `last session: Ns ago (Ns long)`), TCP port probe (`tcp_up`) + `systemctl is-active` service state (`get_comfy_status`), and a 60 s `old -> new` model-switch flash in the header.
+- **New test_28 (monitor Ideogram switch):** suite now pins the monitor's Ideogram block (`v1.21`, `get_comfy_status`, `tcp_up`) so a stale `ai-monitor.py` (e.g. v1.8 without image-engine status) fails the suite.
 
 ## What's New in v1.20.1 (Test Suite Alignment & Ideogram Coverage)
 

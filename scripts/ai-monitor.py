@@ -1,10 +1,11 @@
 #!/usr/bin/env python3
 """
-Real-time terminal dashboard for AI-Switcher (v1.6).
+Real-time terminal dashboard for AI-Switcher (v1.21).
 Displays GPU metrics, live Tok/W efficiency, NUMA memory locality (or single-socket UMA),
-KV-cache occupancy, and active router/embedding states.
+KV-cache occupancy, active router/embedding states, model-switch events, and
+Ideogram 4.6 / ComfyUI image-engine status (on-demand service, session tracking).
 """
-import time, urllib.request, subprocess, os, re, json
+import time, urllib.request, subprocess, os, re, json, socket
 from ai_config import load_config, detect_hardware_topology
 
 RE_STRATA = re.compile(
@@ -103,8 +104,29 @@ def is_port_open(port):
     try: urllib.request.urlopen(f"http://127.0.0.1:{port}/v1/models", timeout=0.3); return True
     except Exception: return False
 
+def tcp_up(port, timeout=0.3):
+    """TCP connect probe for non-OpenAI services (e.g. ComfyUI on 8188)."""
+    try:
+        with socket.create_connection(("127.0.0.1", port), timeout=timeout):
+            return True
+    except Exception:
+        return False
+
+def get_comfy_status(cfg):
+    """Ideogram 4.6 engine state: ComfyUI port reachability + on-demand service status."""
+    port = int(cfg.get("ports", {}).get("comfyui", 8188))
+    svc = cfg.get("services", {}).get("comfyui", "ai-comfyui")
+    svc_active = False
+    try:
+        svc_active = subprocess.call(["systemctl", "is-active", "--quiet", svc]) == 0
+    except Exception:
+        pass
+    return {"port": port, "up": tcp_up(port), "svc_active": svc_active}
+
 if __name__ == "__main__":
     prev_tok, prev_t, llama_samples = 0.0, 0.0, []
+    prev_model, last_switch = None, None                         # model-switch flash tracking
+    comfy_prev_up, comfy_up_since, comfy_last = False, None, None  # image-session tracking
     try:
         while True:
             cfg = load_config()
@@ -118,7 +140,16 @@ if __name__ == "__main__":
             r_stat = fetch_json(f"http://127.0.0.1:{p_router}/v1/status")
             emb_tag = " | Emb: ON" if (r_stat and r_stat.get("embedding_active")) else ""
             r_str = (f"Model: {r_stat.get('active_model') or 'none'} | Req: {r_stat.get('active_requests', 0)}{emb_tag}" if r_stat else "Router: offline")
-            print(f"=== AI LIVE-MONITOR v1.8 ({time.strftime('%H:%M:%S')}) [{r_str}] ===")
+            # Model-switch visibility: flash "old -> new" in the header for 60 s after a change
+            cur_model = r_stat.get("active_model") if r_stat else None
+            if prev_model and cur_model and cur_model != prev_model:
+                last_switch = (time.time(), prev_model, cur_model)
+            if cur_model:
+                prev_model = cur_model
+            sw_tag = ""
+            if last_switch and time.time() - last_switch[0] < 60:
+                sw_tag = f" | switch: {last_switch[1]} -> {last_switch[2]} ({time.time() - last_switch[0]:.0f}s ago)"
+            print(f"=== AI LIVE-MONITOR v1.21 ({time.strftime('%H:%M:%S')}) [{r_str}{sw_tag}] ===")
             print(f"GPU: {gpu_util}% | VRAM: {mem_mb} MiB | {temp_c}°C | {watts:.0f}W | {get_numa_locality_status(cfg)}\n")
 
             if is_port_open(p_strata):
@@ -167,6 +198,23 @@ if __name__ == "__main__":
                 if kv and kv["total"] > 0:
                     warn = " [! >85% Context-Limit]" if kv["pct"] >= 85.0 else ""
                     print(f"    KV-Cache  : {kv['used']:,} / {kv['total']:,} Tokens ({kv['pct']}%){warn} | Slots: {kv['active_slots']}/{kv['slots']}")
+            # --- Ideogram 4.6 / ComfyUI (on-demand): visible sessions + switch events ---
+            c = get_comfy_status(cfg)
+            now_t = time.time()
+            if c["up"] and not comfy_prev_up:
+                comfy_up_since = now_t
+            if not c["up"] and comfy_prev_up and comfy_up_since:
+                comfy_last = (now_t, now_t - comfy_up_since)
+                comfy_up_since = None
+            comfy_prev_up = c["up"]
+            last_tag = (f" | last session: {now_t - comfy_last[0]:.0f}s ago "
+                        f"({comfy_last[1]:.0f}s long)") if comfy_last else ""
+            if c["up"]:
+                run_tag = f"RUNNING ({now_t - comfy_up_since:.0f}s)" if comfy_up_since else "ready (idle)"
+                print(f"\n  Ideogram 4.6: ComfyUI ON (:{c['port']}) | {run_tag}{last_tag}")
+            else:
+                print(f"\n  Ideogram 4.6: ComfyUI OFF (:8188) | service: "
+                      f"{'active' if c['svc_active'] else 'inactive (on-demand)'}{last_tag}")
             time.sleep(0.8)
     except KeyboardInterrupt:
         print("\nMonitor stopped.")

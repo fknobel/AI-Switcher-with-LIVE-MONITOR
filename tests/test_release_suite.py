@@ -1,8 +1,9 @@
 #!/usr/bin/env python3
 """
-Automated pre-release test suite for AI-Switcher and RTX Linux Tray (v1.20.1).
+Automated pre-release test suite for AI-Switcher and RTX Linux Tray (v1.21).
 Covers syntax, portable single/multi-socket topology, VRAM guard, smart routing,
-slot caching, tray single-instance locking, and Ideogram 4.6 image integration.
+slot caching, tray single-instance locking, Ideogram 4.6 image integration, and
+live-monitor switch/event coverage.
 """
 import os, sys, json, tempfile, unittest, threading, urllib.request, py_compile
 from unittest import mock
@@ -383,6 +384,23 @@ class TestReleaseSuite(unittest.TestCase):
             ssrc = f.read()
         for needle in ('"comfyui"', "ai-comfyui", "8188", "ideogram-comfy"):
             self.assertIn(needle, ssrc)
+
+    def test_28_monitor_ideogram_switch(self):
+        # Monitor: version label, Ideogram/ComfyUI block + switch-flash needles, compiles
+        mpath = os.path.join(BASE_DIR, "ai-monitor.py")
+        with open(mpath) as f:
+            msrc = f.read()
+        py_compile.compile(mpath, cfile=os.path.join(tempfile.mkdtemp(), "ai-monitor.pyc"), doraise=True)
+        for needle in ("v1.21", "Ideogram 4.6", "get_comfy_status", "tcp_up",
+                       "last_switch", "comfy_last", "switch:"):
+            self.assertIn(needle, msrc)
+        # Offline functional test: ComfyUI status with unreachable port + missing unit
+        mon = load_mod("ai_monitor", mpath)
+        st = mon.get_comfy_status({"ports": {"comfyui": 59999},
+                                   "services": {"comfyui": "ai-comfyui-nonexistent"}})
+        self.assertEqual(st["port"], 59999)
+        self.assertFalse(st["up"])
+        self.assertFalse(st["svc_active"])
 
 if __name__ == "__main__":
     unittest.main(verbosity=2)
