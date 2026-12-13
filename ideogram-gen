@@ -1,0 +1,225 @@
+#!/usr/bin/env python3
+import argparse, fcntl, json, os, random, shutil, subprocess, sys, time, urllib.request, uuid
+
+COMFY_BASE = "http://127.0.0.1:" + "8188"
+ROUTER_URL = "http://127.0.0.1:" + "8085/v1/chat/completions"
+STRATA_URL = "http://127.0.0.1:" + "8081/v1/chat/completions"
+COMFY_OUT = "/mnt/programme/Local_Ai/ideogram-comfy/ComfyUI/output"
+COMFY_IN = "/mnt/programme/Local_Ai/ideogram-comfy/ComfyUI/input"
+LOCK_FILE = "/tmp/ideogram-gen.lock"
+STAMP_FILE = "/tmp/ideogram-gen.last_activity"
+
+DIT = "ideogram_4.6_int8_convrot.safetensors"
+ENC = "qwen3vl_8b_int8_convrot.safetensors"
+VAE = "flux2-vae.safetensors"
+
+SYS_T2I = (
+    "You are an expert prompt architect for Ideogram 4.6 Dev. Convert the user's request into a single valid JSON object. "
+    "Output ONLY valid JSON, no markdown, no commentary. Keys: subject, composition, lighting, style, environment, "
+    "color_palette (3-5 hex codes), typography (null or list of {text, placement, style} with exact quoted text). "
+    "Prefer realistic materials, optics, and natural lighting; avoid generic CGI buzzwords."
+)
+SYS_EDIT = (
+    "You are an image-editing architect for Ideogram 4.6 Dev. Convert the edit request into a single valid JSON object. "
+    "Output ONLY valid JSON, no markdown. Keys: edit_action, target_element, preserve, reference_mapping, typography."
+)
+
+def ping(url):
+    try:
+        with urllib.request.urlopen(url, timeout=1.0) as r:
+            return r.status == 200
+    except Exception:
+        return False
+
+def touch_activity():
+    try:
+        open(STAMP_FILE, "w").write(str(time.time()))
+    except Exception:
+        pass
+
+def active_llm():
+    try:
+        cfg = json.loads(open(os.path.expanduser("~/.config/ai-switcher/config.json")).read())
+        svcs = cfg.get("services", {})
+        if subprocess.check_output(["systemctl", "is-active", svcs.get("strata", "ai-strata")], text=True, stderr=subprocess.DEVNULL).strip() == "active":
+            return "qwen4-strata"
+        if subprocess.check_output(["systemctl", "is-active", svcs.get("llamacpp", "ai-llamacpp")], text=True, stderr=subprocess.DEVNULL).strip() == "active":
+            return "qwen4"
+    except Exception:
+        pass
+    return "qwen4-strata"
+
+def run_watchdog(timeout_s, restore_prof):
+    touch_activity()
+    while True:
+        time.sleep(15)
+        if not ping(f"{COMFY_BASE}/system_stats"):
+            break
+        try:
+            last = float(open(STAMP_FILE).read().strip())
+        except Exception:
+            last = time.time()
+        if time.time() - last >= timeout_s:
+            with open(LOCK_FILE, "w") as lf:
+                fcntl.flock(lf, fcntl.LOCK_EX)
+                if ping(f"{COMFY_BASE}/system_stats"):
+                    subprocess.run(["ai-switch", restore_prof or "qwen4-strata", "--no-ide-sync"], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+            break
+
+def spawn_watchdog(timeout_s, restore_prof):
+    if timeout_s <= 0:
+        return
+    subprocess.run(["pkill", "-f", "ideogram-gen --watchdog"], stderr=subprocess.DEVNULL)
+    subprocess.Popen(
+        [sys.executable, os.path.abspath(__file__), "--watchdog", str(timeout_s), "--restore-target", restore_prof or "qwen4-strata"],
+        stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, start_new_session=True
+    )
+def expand_prompt(prompt, is_edit=False):
+    url = ROUTER_URL if ping("http://127.0.0.1:" + "8085/v1/models") else (STRATA_URL if ping("http://127.0.0.1:" + "8081/health") else None)
+    if not url:
+        print("[WARN] Kein aktiver Qwen4-Server -> nutze Roh-Prompt.", file=sys.stderr)
+        return prompt
+    payload = {
+        "model": "qwen4-strata",
+        "messages": [{"role": "system", "content": SYS_EDIT if is_edit else SYS_T2I}, {"role": "user", "content": prompt}],
+        "temperature": 0.4, "max_tokens": 2048, "chat_template_kwargs": {"enable_thinking": False},
+    }
+    t0 = time.perf_counter()
+    req = urllib.request.Request(url, data=json.dumps(payload).encode(), headers={"Content-Type": "application/json"}, method="POST")
+    try:
+        with urllib.request.urlopen(req, timeout=45) as r:
+            txt = json.loads(r.read().decode())["choices"][0]["message"]["content"].strip()
+            if txt.startswith("```"):
+                txt = txt.strip("`").removeprefix("json").strip()
+            json.loads(txt)
+            print(f"[QWEN4] JSON-Caption erstellt in {time.perf_counter() - t0:.2f}s")
+            return txt
+    except Exception as e:
+        print(f"[WARN] Qwen4-Expansion fehlgeschlagen ({e}) -> nutze Roh-Prompt.", file=sys.stderr)
+        return prompt
+
+def stage_refs(refs):
+    os.makedirs(COMFY_IN, exist_ok=True)
+    names = []
+    for i, src in enumerate(refs):
+        if not os.path.isfile(src):
+            raise FileNotFoundError(f"Referenzbild fehlt: {src}")
+        ext = os.path.splitext(src)[1] or ".png"
+        dst = f"ideogram_ref_{i}_{int(time.time())}{ext}"
+        shutil.copy2(src, os.path.join(COMFY_IN, dst))
+        names.append(dst)
+    return names
+
+def build_wf(prompt, w, h, seed, prefix, refs=None):
+    wf = {
+        "1": {"class_type": "UNETLoader", "inputs": {"unet_name": DIT, "weight_dtype": "default"}},
+        "2": {"class_type": "CLIPLoader", "inputs": {"clip_name": ENC, "type": "ideogram4", "device": "default"}},
+        "3": {"class_type": "VAELoader", "inputs": {"vae_name": VAE}},
+        "9": {"class_type": "CLIPTextEncode", "inputs": {"clip": ["2", 0], "text": prompt}},
+        "10": {"class_type": "KSamplerSelect", "inputs": {"sampler_name": "euler"}},
+        "11": {"class_type": "RandomNoise", "inputs": {"noise_seed": seed}},
+        "12": {"class_type": "BasicGuider", "inputs": {"model": ["1", 0], "conditioning": ["9", 0]}},
+        "13": {"class_type": "SamplerCustomAdvanced", "inputs": {"noise": ["11", 0], "guider": ["12", 0], "sampler": ["10", 0], "sigmas": ["15", 0], "latent_image": ["17", 0]}},
+        "14": {"class_type": "VAEDecode", "inputs": {"samples": ["13", 0], "vae": ["3", 0]}},
+        "15": {"class_type": "Ideogram4Scheduler", "inputs": {"steps": 12, "width": w, "height": h, "mu": 1.25, "std": 2.25, "alpha": 0.25}},
+        "17": {"class_type": "EmptyFlux2LatentImage", "inputs": {"width": w, "height": h, "batch_size": 1}},
+        "18": {"class_type": "SaveImage", "inputs": {"filename_prefix": prefix, "images": ["14", 0]}},
+    }
+    if refs:
+        cond = ["9", 0]
+        for i, fn in enumerate(refs):
+            l_id, r_id, e_id = str(30 + i * 3), str(31 + i * 3), str(32 + i * 3)
+            wf[l_id] = {"class_type": "LoadImage", "inputs": {"image": fn}}
+            wf[e_id] = {"class_type": "VAEEncode", "inputs": {"pixels": [l_id, 0], "vae": ["3", 0]}}
+            wf[r_id] = {"class_type": "ReferenceLatent", "inputs": {"conditioning": cond, "latent": [e_id, 0]}}
+            cond = [r_id, 0]
+        wf["12"]["inputs"]["conditioning"] = cond
+    return wf
+
+def run_comfy(wf, timeout=180):
+    req = urllib.request.Request(f"{COMFY_BASE}/prompt", data=json.dumps({"prompt": wf, "client_id": str(uuid.uuid4())}).encode(), headers={"Content-Type": "application/json"}, method="POST")
+    with urllib.request.urlopen(req, timeout=15) as r:
+        pid = json.loads(r.read().decode())["prompt_id"]
+    t0 = time.perf_counter()
+    while time.perf_counter() - t0 < timeout:
+        with urllib.request.urlopen(f"{COMFY_BASE}/history/{pid}", timeout=10) as r:
+            hist = json.loads(r.read().decode())
+        if pid in hist:
+            st = hist[pid].get("status", {})
+            if st.get("status_str") == "error":
+                raise RuntimeError(f"ComfyUI Fehler: {st}")
+            imgs = hist[pid].get("outputs", {}).get("18", {}).get("images", [])
+            if imgs:
+                sub = imgs[0].get("subfolder", "")
+                p = os.path.join(COMFY_OUT, sub, imgs[0]["filename"]) if sub else os.path.join(COMFY_OUT, imgs[0]["filename"])
+                return p, time.perf_counter() - t0
+        time.sleep(0.25)
+    raise TimeoutError("ComfyUI Render-Timeout")
+
+def main():
+    ap = argparse.ArgumentParser(description="Ideogram 4.6 Hybrid CLI")
+    ap.add_argument("prompt", nargs="?", default="")
+    ap.add_argument("-W", "--width", type=int, default=1024)
+    ap.add_argument("-H", "--height", type=int, default=1024)
+    ap.add_argument("-s", "--seed", type=int, default=None)
+    ap.add_argument("-r", "--ref", action="append", default=[])
+    ap.add_argument("-o", "--out", default=None)
+    ap.add_argument("--raw", action="store_true")
+    ap.add_argument("--no-auto-switch", action="store_true")
+    ap.add_argument("--restore-llm", action="store_true")
+    ap.add_argument("--idle-timeout", type=int, default=300)
+    ap.add_argument("--watchdog", type=int, default=0, help=argparse.SUPPRESS)
+    ap.add_argument("--restore-target", default="qwen4-strata", help=argparse.SUPPRESS)
+    args = ap.parse_args()
+
+    if args.watchdog > 0:
+        run_watchdog(args.watchdog, args.restore_target)
+        return
+    if not args.prompt:
+        ap.error("Bitte einen Prompt angeben.")
+    if args.width % 16 != 0 or args.height % 16 != 0:
+        sys.exit("FEHLER: Breite und Hoehe muessen durch 16 teilbar sein.")
+
+    with open(LOCK_FILE, "w") as lf:
+        fcntl.flock(lf, fcntl.LOCK_EX)
+        touch_activity()
+        seed = args.seed if args.seed is not None else random.randint(1, 2**31 - 1)
+        prev = active_llm()
+        caption = args.prompt if args.raw else expand_prompt(args.prompt, is_edit=bool(args.ref))
+
+        switched = False
+        if not ping(f"{COMFY_BASE}/system_stats"):
+            if args.no_auto_switch:
+                sys.exit("FEHLER: ComfyUI inaktiv.")
+            print("[SWITCH] Wechsle auf Profil 'ideogram46'...")
+            subprocess.run(["ai-switch", "ideogram46", "--no-ide-sync"], check=True)
+            switched = True
+            for _ in range(60):
+                if ping(f"{COMFY_BASE}/system_stats"):
+                    break
+                time.sleep(0.5)
+            else:
+                sys.exit("FEHLER: ComfyUI nicht rechtzeitig erreichbar.")
+
+        refs = stage_refs(args.ref) if args.ref else None
+        wf = build_wf(caption, args.width, args.height, seed, "ideogram46_hybrid", refs)
+        print(f"[RENDER] Starte Ideogram 4.6 ({args.width}x{args.height}, Seed {seed})...")
+        img, dt = run_comfy(wf)
+        touch_activity()
+        print(f"[OK] Fertig in {dt:.2f}s -> {img}")
+
+        if args.out:
+            os.makedirs(os.path.dirname(os.path.abspath(args.out)), exist_ok=True)
+            shutil.copy2(img, args.out)
+            print(f"[SAVED] {args.out}")
+
+        if args.restore_llm and (switched or ping(f"{COMFY_BASE}/system_stats")):
+            subprocess.run(["pkill", "-f", "ideogram-gen --watchdog"], stderr=subprocess.DEVNULL)
+            print(f"[SWITCH] Stelle {prev} wieder her...")
+            subprocess.run(["ai-switch", prev, "--no-ide-sync"], check=True)
+        elif args.idle_timeout > 0:
+            spawn_watchdog(args.idle_timeout, prev)
+            print(f"[WATCHDOG] ComfyUI bleibt warm (Auto-Restore auf {prev} nach {args.idle_timeout}s Inaktivitaet).")
+
+if __name__ == "__main__":
+    main()
