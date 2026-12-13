@@ -48,16 +48,32 @@ def ensure_svg(icons_dir, tag, color="#3b82f6"):
             f.write(svg)
     return p
 
+_GPU_CACHE = {}
+_GPU_LOG_TS = [0.0]
+
 def get_gpu():
-    # timeout=3 + absolute-path fallback: nvidia-smi can exceed 1 s under load
-    # (busy GPU); the old 1-s timeout fell back to fake zeros (VRAM 0.0/24.0 GB).
+    # nvidia-smi can be slow on this host (NVML init / busy GPU): the old
+    # 1-s timeout fell back to fake zeros (VRAM 0.0/24.0 GB). 8 s covers the
+    # slow path, the last good reading is cached and reused on failure, and
+    # errors are logged (rate-limited) to ~/ai-tray-gpu-error.log instead of
+    # being swallowed silently.
     try:
         smi = shutil.which("nvidia-smi") or "/usr/bin/nvidia-smi"
-        out = subprocess.check_output([smi, "--query-gpu=utilization.gpu,memory.used,memory.total,temperature.gpu", "--format=csv,noheader,nounits"], text=True, timeout=3).strip()
+        out = subprocess.check_output([smi, "--query-gpu=utilization.gpu,memory.used,memory.total,temperature.gpu", "--format=csv,noheader,nounits"], text=True, timeout=8).strip()
         u, mu, mt, t = [x.strip() for x in out.split(",")]
-        return int(u), round(int(mu) / 1024, 1), round(int(mt) / 1024, 1), int(t)
-    except Exception:
+        _GPU_CACHE.update(u=int(u), mu=round(int(mu) / 1024, 1), mt=round(int(mt) / 1024, 1), t=int(t))
+    except Exception as e:
+        if time.time() - _GPU_LOG_TS[0] > 30:
+            _GPU_LOG_TS[0] = time.time()
+            try:
+                with open(os.path.expanduser("~/ai-tray-gpu-error.log"), "a") as f:
+                    f.write(f"{time.strftime('%Y-%m-%d %H:%M:%S')} get_gpu failed: {type(e).__name__}: {e}\n")
+            except Exception:
+                pass
+        if _GPU_CACHE:
+            return _GPU_CACHE["u"], _GPU_CACHE["mu"], _GPU_CACHE["mt"], _GPU_CACHE["t"]
         return None, None, None, None
+    return _GPU_CACHE["u"], _GPU_CACHE["mu"], _GPU_CACHE["mt"], _GPU_CACHE["t"]
 
 def read_strata_stats(slog):
     if not os.path.exists(slog): return None
