@@ -1,6 +1,6 @@
 #!/usr/bin/env python3
 """
-Automated pre-release test suite for AI-Switcher and RTX Linux Tray (v1.21).
+Automated pre-release test suite for AI-Switcher and RTX Linux Tray (v1.22).
 Covers syntax, portable single/multi-socket topology, VRAM guard, smart routing,
 slot caching, tray single-instance locking, Ideogram 4.6 image integration, and
 live-monitor switch/event coverage.
@@ -391,7 +391,7 @@ class TestReleaseSuite(unittest.TestCase):
         with open(mpath) as f:
             msrc = f.read()
         py_compile.compile(mpath, cfile=os.path.join(tempfile.mkdtemp(), "ai-monitor.pyc"), doraise=True)
-        for needle in ("v1.21", "Ideogram 4.6", "get_comfy_status", "tcp_up",
+        for needle in ("v1.22", "Ideogram 4.6", "get_comfy_status", "tcp_up",
                        "last_switch", "comfy_last", "switch:"):
             self.assertIn(needle, msrc)
         # Offline functional test: ComfyUI status with unreachable port + missing unit

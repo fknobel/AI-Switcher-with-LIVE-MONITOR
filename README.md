@@ -1,4 +1,9 @@
-# AI-Switcher with LIVE-MONITOR (`v1.20.2`)
+# AI-Switcher with LIVE-MONITOR (`v1.20.3`)
+
+## What's New in v1.20.3 (Live-Monitor Ideogram Line Cleanup)
+
+- **Live-Monitor v1.22:** the image-engine line drops the "4.6" suffix and the session-age tag — it now reads `Ideogram: ComfyUI ON/OFF …` and, after a session, appends `last run: Ns long` (was `Ideogram 4.6: … last session: Ns ago (Ns long)`).
+- **test_28 needle updated** (`v1.21` → `v1.22`) to match the version bump — spec change, not a regression.
 
 A lightweight, zero-overhead **Local AI Model Switcher, Smart Auto-Switching Reverse-Proxy Router, System-Tray Applet, Modern GTK3 Control Center, VS Code Auto-Configurator, and Real-Time Terminal Monitor** built and tested on **Ubuntu 26.04 LTS** for Linux workstations running **llama.cpp** and **Strata Engine** side by side.
 

@@ -1,6 +1,6 @@
 #!/usr/bin/env python3
 """
-Real-time terminal dashboard for AI-Switcher (v1.21).
+Real-time terminal dashboard for AI-Switcher (v1.22).
 Displays GPU metrics, live Tok/W efficiency, NUMA memory locality (or single-socket UMA),
 KV-cache occupancy, active router/embedding states, model-switch events, and
 Ideogram 4.6 / ComfyUI image-engine status (on-demand service, session tracking).
@@ -149,7 +149,7 @@ if __name__ == "__main__":
             sw_tag = ""
             if last_switch and time.time() - last_switch[0] < 60:
                 sw_tag = f" | switch: {last_switch[1]} -> {last_switch[2]} ({time.time() - last_switch[0]:.0f}s ago)"
-            print(f"=== AI LIVE-MONITOR v1.21 ({time.strftime('%H:%M:%S')}) [{r_str}{sw_tag}] ===")
+            print(f"=== AI LIVE-MONITOR v1.22 ({time.strftime('%H:%M:%S')}) [{r_str}{sw_tag}] ===")
             print(f"GPU: {gpu_util}% | VRAM: {mem_mb} MiB | {temp_c}°C | {watts:.0f}W | {get_numa_locality_status(cfg)}\n")
 
             if is_port_open(p_strata):
@@ -207,13 +207,12 @@ if __name__ == "__main__":
                 comfy_last = (now_t, now_t - comfy_up_since)
                 comfy_up_since = None
             comfy_prev_up = c["up"]
-            last_tag = (f" | last session: {now_t - comfy_last[0]:.0f}s ago "
-                        f"({comfy_last[1]:.0f}s long)") if comfy_last else ""
+            last_tag = f" | last run: {comfy_last[1]:.0f} s long" if comfy_last else ""
             if c["up"]:
                 run_tag = f"RUNNING ({now_t - comfy_up_since:.0f}s)" if comfy_up_since else "ready (idle)"
-                print(f"\n  Ideogram 4.6: ComfyUI ON (:{c['port']}) | {run_tag}{last_tag}")
+                print(f"\n  Ideogram: ComfyUI ON (:{c['port']}) | {run_tag}{last_tag}")
             else:
-                print(f"\n  Ideogram 4.6: ComfyUI OFF (:8188) | service: "
+                print(f"\n  Ideogram: ComfyUI OFF (:8188) | service: "
                       f"{'active' if c['svc_active'] else 'inactive (on-demand)'}{last_tag}")
             time.sleep(0.8)
     except KeyboardInterrupt:
