@@ -356,6 +356,7 @@ class RouterHandler(http.server.BaseHTTPRequestHandler):
                 print(f"[IDEOGRAM-CHAT-ERR] {e}", flush=True)
             import io
             self.rfile = io.BytesIO(raw_body)
+            if "Content-Length" in self.headers: del self.headers["Content-Length"]
             self.headers["Content-Length"] = str(len(raw_body))
 
         # --- IDEOGRAM /v1/images/generations HOOK ---
