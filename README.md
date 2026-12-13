@@ -1,4 +1,8 @@
-# AI-Switcher with LIVE-MONITOR (`v1.20.3`)
+# AI-Switcher with LIVE-MONITOR (`v1.20.4`)
+
+## What's New in v1.20.4 (AI Tray GPU Stats Fix)
+
+- **ai-tray.py GPU-stats hardening:** the `nvidia-smi` query now uses a 3 s timeout (was 1 s) and an absolute-path fallback (`shutil.which` → `/usr/bin/nvidia-smi`); on query failure the tray shows an honest `GPU: -- | VRAM: -- | --°C` instead of fake zeros. Root cause: under heavy GPU load `nvidia-smi` can exceed 1 s, so the tray displayed `VRAM: 0.0/24.0 GB` while VRAM was nearly full.
 
 ## What's New in v1.20.3 (Live-Monitor Ideogram Line Cleanup)
 

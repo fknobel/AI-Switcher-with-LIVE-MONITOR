@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-import os, re, sys, time, json, fcntl, urllib.request, subprocess, threading, gi
+import os, re, sys, time, json, fcntl, shutil, urllib.request, subprocess, threading, gi
 gi.require_version("Gtk", "3.0")
 gi.require_version("AyatanaAppIndicator3", "0.1")
 from gi.repository import Gtk, GLib, AyatanaAppIndicator3
@@ -49,12 +49,15 @@ def ensure_svg(icons_dir, tag, color="#3b82f6"):
     return p
 
 def get_gpu():
+    # timeout=3 + absolute-path fallback: nvidia-smi can exceed 1 s under load
+    # (busy GPU); the old 1-s timeout fell back to fake zeros (VRAM 0.0/24.0 GB).
     try:
-        out = subprocess.check_output(["nvidia-smi", "--query-gpu=utilization.gpu,memory.used,memory.total,temperature.gpu", "--format=csv,noheader,nounits"], text=True, timeout=1).strip()
+        smi = shutil.which("nvidia-smi") or "/usr/bin/nvidia-smi"
+        out = subprocess.check_output([smi, "--query-gpu=utilization.gpu,memory.used,memory.total,temperature.gpu", "--format=csv,noheader,nounits"], text=True, timeout=3).strip()
         u, mu, mt, t = [x.strip() for x in out.split(",")]
         return int(u), round(int(mu) / 1024, 1), round(int(mt) / 1024, 1), int(t)
     except Exception:
-        return 0, 0.0, 24.0, 0
+        return None, None, None, None
 
 def read_strata_stats(slog):
     if not os.path.exists(slog): return None
@@ -214,7 +217,10 @@ class AITrayApp:
         if self.switching: return True
         cfg = load_config()
         u, mu, mt, temp = get_gpu()
-        self.lbl_gpu.set_label(f"GPU: {u}% | VRAM: {mu}/{mt} GB | {temp}°C")
+        if u is None:
+            self.lbl_gpu.set_label("GPU: -- | VRAM: -- | --°C")
+        else:
+            self.lbl_gpu.set_label(f"GPU: {u}% | VRAM: {mu}/{mt} GB | {temp}°C")
         s_act = subprocess.call(["systemctl", "is-active", "--quiet", cfg["services"]["strata"]]) == 0
         l_act = subprocess.call(["systemctl", "is-active", "--quiet", cfg["services"]["llamacpp"]]) == 0
         c_act = subprocess.call(["systemctl", "is-active", "--quiet", cfg.get("services", {}).get("comfyui", "ai-comfyui")]) == 0
@@ -223,7 +229,7 @@ class AITrayApp:
             self.ind.set_icon_full(ensure_svg(cfg["paths"]["icons_dir"], "35XL", "#10b981"), "Strata")
             self.lbl_model.set_label("Active: Qwen4-35B XL (Strata :8081)")
             if st:
-                live = f"⚡ {st['last_tg']:.1f} | " if u > 25 else ""
+                live = f"⚡ {st['last_tg']:.1f} | " if (u or 0) > 25 else ""
                 self.lbl_tg.set_label(f"TG: {live}Min {st['tg'][0]:.1f} / Ø {st['tg'][1]:.1f} / Max {st['tg'][2]:.1f} Tok/s")
                 self.lbl_pp.set_label(f"PP: Min {st['pp'][0]:.0f} / Ø {st['pp'][1]:.0f} / Max {st['pp'][2]:.0f} Tok/s")
                 self.lbl_tok.set_label(f"Tokens: In {st['in_tot']:,} ({st['in_new']:,} new) | Out {st['out']:,}")
