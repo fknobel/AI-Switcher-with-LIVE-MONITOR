@@ -1,4 +1,15 @@
-# AI-Switcher with LIVE-MONITOR (`v1.20.5`)
+# AI-Switcher with LIVE-MONITOR (`v1.20.6`)
+
+## What's New in v1.20.6 (Router Thinking-Flag Sync + swift Permanent Default)
+- **Router:** `preserve_thinking=False` is now enforced for `qwen4-strata` / `auto-code`
+  (`chat_template_kwargs` setdefault) — host-side change synced into the repo (shorter thinking
+  time, higher accuracy; Strata Control 0.1.75.2).
+- **ai_config:** swift is the permanent default: `strata_log` →
+  `strata-swift-qwen4-35b-a3b-q4_k_xl.log`, `CONFIG_VERSION` → `1.11` (config.json migrates
+  idempotently on next run).
+- **Suite:** the host copy was stale (v1.20.1 generation, no test_27/28) — deploy script syncs
+  the v1.22 suite.
+- Test suite: 28 tests, 3 NUMA-baseline failures only (sandbox).
 
 ## What's New in v1.20.5 (AI Tray GPU Stats — Real Fix)
 

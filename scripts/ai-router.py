@@ -368,7 +368,13 @@ class RouterHandler(http.server.BaseHTTPRequestHandler):
                 rj = json.loads(body.decode("utf-8"))
                 if rj.get("stream") and "stream_options" not in rj:
                     rj["stream_options"] = {"include_usage": True}
-                    body = json.dumps(rj).encode("utf-8")
+                if rj.get("model") in ("qwen4-strata", "auto-code"):
+                    ctk = rj.get("chat_template_kwargs")
+                    if not isinstance(ctk, dict):
+                        ctk = {}
+                    ctk.setdefault("preserve_thinking", False)
+                    rj["chat_template_kwargs"] = ctk
+                body = json.dumps(rj).encode("utf-8")
             except Exception: pass
             ok, err_msg, body = self.ensure_requested_model(cfg, body)
             if not ok:

@@ -87,7 +87,7 @@ def detect_hardware_topology():
     }
 
 
-CONFIG_VERSION = "1.10"
+CONFIG_VERSION = "1.11"
 
 
 def _build_default_config():
@@ -101,7 +101,7 @@ def _build_default_config():
             "model_dir": "/mnt/programme/Local_Ai/models",
             "llama_bin": "/mnt/programme/Local_Ai/llama.cpp/build/bin/llama-server",
             "cache_dir": "/mnt/programme/Local_Ai/cache",
-            "strata_log": "/mnt/programme/Local_Ai/strata/repo/terminal/strata-qwen4-35b-a3b-ud-q4_k_xl.log",
+            "strata_log": "/mnt/programme/Local_Ai/strata/repo/terminal/strata-swift-qwen4-35b-a3b-q4_k_xl.log",
             "icons_dir": "/mnt/programme/Local_Ai/Basic_Config/icons",
             "gpu_helper": "/usr/local/bin/gpu-tray-helper",
         },
