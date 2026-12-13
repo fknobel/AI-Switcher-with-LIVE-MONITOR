@@ -265,7 +265,7 @@ def check_vram_guard(cfg, prof):
     try:
         total_mb = int(subprocess.check_output(["nvidia-smi", "--query-gpu=memory.total", "--format=csv,noheader,nounits"], text=True).strip().splitlines()[0])
         apps = subprocess.check_output(["nvidia-smi", "--query-compute-apps=process_name,used_memory", "--format=csv,noheader,nounits"], text=True).strip().splitlines()
-        external_mb = sum(int(float(l.split(",", 1)[1].strip())) for l in apps if "," in l and not any(k in l.split(",", 1)[0].lower() for k in ("llama-server", "strata")))
+        external_mb = sum(int(float(l.split(",", 1)[1].strip())) for l in apps if "," in l and not any(k in l.split(",", 1)[0].lower() for k in ("llama-server", "strata", "ideogram-comfy", "comfyui")))
         avail_mb = total_mb - external_mb
         if avail_mb < req_mb:
             return False, f"VRAM Guard: {avail_mb} MiB free, {req_mb} MiB required (external apps use {external_mb} MiB)."
@@ -292,6 +292,7 @@ def main():
     profiles = {p["id"]: p for p in cfg.get("profiles", [])}
     svc_llama, svc_strata = cfg["services"]["llamacpp"], cfg["services"]["strata"]
     svc_emb = cfg["services"].get("embedding", "ai-embedding")
+    svc_comfy = cfg["services"].get("comfyui", "ai-comfyui")
 
     if not mode:
         print("Usage: ai-switch <profile|preload|embed-on|embed-off|off> [--no-ide-sync]\n  off              -> Stop all AI servers\n  preload <id|all> -> Warm GGUF weights into RAM page cache")
@@ -320,7 +321,7 @@ def main():
 
     if mode == "off":
         if save_slot_cache(cfg): print("[CACHE] Saved active KV-cache slot snapshot.")
-        subprocess.run(["sudo", "systemctl", "stop", svc_llama, svc_strata, svc_emb], stderr=subprocess.DEVNULL)
+        subprocess.run(["sudo", "systemctl", "stop", svc_llama, svc_strata, svc_comfy, svc_emb], stderr=subprocess.DEVNULL)
         apply_gpu_hook(cfg, "idle")
         print("[OK] All AI services stopped – full VRAM capacity freed!")
         subprocess.run(["nvidia-smi", "--query-gpu=name,memory.used,memory.total", "--format=csv"])
@@ -337,10 +338,34 @@ def main():
     prev_id = get_running_llamacpp_profile(cfg)
     prev_files = resolve_model_files(cfg, profiles[prev_id]) if (prev_id and prev_id in profiles and prev_id != prof["id"]) else []
     if save_slot_cache(cfg): print("[CACHE] Saved active KV-cache slot snapshot before switch.")
-    subprocess.run(["sudo", "systemctl", "stop", svc_llama, svc_strata], stderr=subprocess.DEVNULL)
+    subprocess.run(["sudo", "systemctl", "stop", svc_llama, svc_strata, svc_comfy], stderr=subprocess.DEVNULL)
     apply_gpu_hook(cfg, "active")
 
-    if prof.get("engine") == "strata":
+    if prof.get("engine") == "comfyui":
+        if prev_files: evict_numa_cache(cfg, prev_files)
+        gprof = prof.get("gpu_profile")
+        helper = cfg.get("paths", {}).get("gpu_helper", "/usr/local/bin/gpu-tray-helper")
+        if gprof and os.path.exists(helper):
+            subprocess.run(["sudo", "-n", helper, gprof], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+        comfy_root = cfg.get("paths", {}).get("comfyui_dir", "/mnt/programme/Local_Ai/ideogram-comfy")
+        port_c = cfg.get("ports", {}).get("comfyui", 8188)
+        node = int(cfg.get("hardware", {}).get("numa_node", 1))
+        numa_pfx = f"/usr/bin/numactl --cpunodebind={node} --membind={node} " if os.path.exists("/usr/bin/numactl") else ""
+        user = os.environ.get("SUDO_USER") or os.environ.get("USER") or "florian-knobel"
+        unit = (
+            f"[Unit]\nDescription=Local AI Image Server - {prof['desc']}\n"
+            f"After=network.target local-fs.target\nConflicts={svc_llama}.service {svc_strata}.service\n\n"
+            f"[Service]\nType=simple\nUser={user}\nWorkingDirectory={comfy_root}/ComfyUI\n"
+            f"Environment=\"HF_HOME={comfy_root}/hf-cache\"\n"
+            f"ExecStart={numa_pfx}{comfy_root}/venv/bin/python {comfy_root}/ComfyUI/main.py "
+            f"--listen 127.0.0.1 --port {port_c} --bf16-vae\n"
+            f"Restart=on-failure\nRestartSec=5\n\n[Install]\nWantedBy=multi-user.target\n"
+        )
+        subprocess.run(["sudo", "tee", f"/etc/systemd/system/{svc_comfy}.service"], input=unit, text=True, stdout=subprocess.DEVNULL, check=True)
+        subprocess.run(["sudo", "systemctl", "daemon-reload"], check=True)
+        subprocess.run(["sudo", "systemctl", "start", svc_comfy], check=True)
+        print(f"[OK] Activated: {prof['desc']} (Port {port_c}, NUMA-Node {node}, GPU-Mode: {gprof or 'default'})")
+    elif prof.get("engine") == "strata":
         if prev_files: evict_numa_cache(cfg, prev_files)
         print(f"Starting {prof['desc']}...")
         subprocess.run(["sudo", "systemctl", "start", svc_strata], check=True)

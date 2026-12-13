@@ -116,6 +116,7 @@ class AITrayApp:
         m.append(Gtk.SeparatorMenuItem())
 
         for p in self.cfg.get("profiles", []):
+            if p.get("engine") == "comfyui": continue
             if p.get("engine") == "strata" and not self.cfg["hardware"].get("strata_enabled", True):
                 continue
             item = Gtk.MenuItem(label=p["label"])
@@ -216,6 +217,7 @@ class AITrayApp:
         self.lbl_gpu.set_label(f"GPU: {u}% | VRAM: {mu}/{mt} GB | {temp}°C")
         s_act = subprocess.call(["systemctl", "is-active", "--quiet", cfg["services"]["strata"]]) == 0
         l_act = subprocess.call(["systemctl", "is-active", "--quiet", cfg["services"]["llamacpp"]]) == 0
+        c_act = subprocess.call(["systemctl", "is-active", "--quiet", cfg.get("services", {}).get("comfyui", "ai-comfyui")]) == 0
         if s_act:
             st = read_strata_stats(cfg["paths"]["strata_log"])
             self.ind.set_icon_full(ensure_svg(cfg["paths"]["icons_dir"], "35XL", "#10b981"), "Strata")
@@ -249,6 +251,13 @@ class AITrayApp:
                 self.lbl_tok.set_label(f"Tokens: In {int(it):,} | Out {int(pt):,}{kv_str}")
             except Exception:
                 pass
+        elif c_act:
+            port_c = cfg.get("ports", {}).get("comfyui", 8188)
+            self.ind.set_icon_full(ensure_svg(cfg["paths"]["icons_dir"], "IMG", "#8b5cf6"), "Ideogram 4.6")
+            self.lbl_model.set_label(f"Active: Ideogram 4.6 Dev (ComfyUI :{port_c})")
+            self.lbl_tg.set_label("Engine: INT8 ConvRot | 12 Steps (Euler)")
+            self.lbl_pp.set_label("Power: 400W Boost | NUMA-Node 1")
+            self.lbl_tok.set_label("Status: Generating / Warm in VRAM")
         else:
             oom = False
             if subprocess.call(["systemctl", "is-failed", "--quiet", cfg["services"]["llamacpp"]]) == 0:

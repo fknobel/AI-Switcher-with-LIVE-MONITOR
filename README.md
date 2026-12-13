@@ -4,6 +4,23 @@ A lightweight, zero-overhead **Local AI Model Switcher, Smart Auto-Switching Rev
 
 Designed and battle-tested on an **HP Z840 Dual-Xeon Workstation** with **256 GB ECC RAM** and an **NVIDIA RTX 3090 (24 GB VRAM)** for seamless agentic coding workflows (VS Code / Cline / Continue) at **210–350+ tokens/sec** — while remaining fully portable and auto-configured for any **single-socket or multi-socket** Linux GPU workstation.
 
+
+## What's New in v1.20 (Ideogram 4.6 Dev Integration, `/v1/images` API & Stack Tuning)
+
+* **Native Image Generation (`ideogram46`):** Seamless VRAM handoff and auto-loading for Ideogram 4.6 Dev alongside local LLM workflows.
+* **OpenAI-Compatible `/v1/images` Endpoint:** Built directly into `ai-router.py` for standardized local image generation requests.
+* **CLI Generator (`ideogram-gen`):** Fast terminal wrapper (`scripts/ideogram-gen`) for prompt-to-image generation with automatic model routing.
+* **Stack & VRAM Tuning:** Improved model unloading, faster context switching, and tightened power-limit synchronization.
+
+### Quickstart (Ideogram 4.6 Dev)
+```bash
+# Switch active backend to Ideogram 4.6 Dev
+ai-switch ideogram46
+
+# Generate an image directly from the terminal
+ideogram-gen "cyberpunk workstation in a rainy neon alley, photorealistic"
+```
+
 ## Visual Preview
 
 ### System Tray & Workflow Presets (`ai-tray.py` v1.9)

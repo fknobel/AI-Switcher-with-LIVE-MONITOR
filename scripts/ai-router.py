@@ -46,15 +46,17 @@ def resolve_profile(cfg, model_name, payload_obj=None):
 
     # 1. Virtual smart-routing aliases ('auto', 'auto-code')
     if q in ("auto", "auto-code") and auto.get("smart_task_routing", True):
-        est_tok = estimate_prompt_tokens(payload_obj or {})
-        has_tools = bool((payload_obj or {}).get("tools"))
-        has_reasoning = bool((payload_obj or {}).get("reasoning_effort"))
+        # Depth = explicit task keywords ONLY. Agentic clients (Hermes, Cline,
+        # ...) attach a large tool catalog + reasoning flag to every request,
+        # and estimate_prompt_tokens counts the tool JSON too -- so has_tools /
+        # reasoning_effort / est_tok are always-true here and would force every
+        # chat onto the deep profile (endless switch thrashing).
         last_txt = ""
         for m in reversed((payload_obj or {}).get("messages", [])):
             if m.get("role") == "user":
                 last_txt = str(m.get("content", "")).lower()[:1000]
                 break
-        is_deep = has_tools or has_reasoning or est_tok > 6000 or any(k in last_txt for k in ("architect", "refactor", "debug", "analyze", "step by step", "plan"))
+        is_deep = any(k in last_txt for k in ("architect", "refactor", "debug", "analyze", "step by step", "plan"))
         chosen_id = auto.get("deep_profile" if is_deep else "fast_profile", "qwen4-strata").lower()
         target = by_id.get(chosen_id)
         reason = f"Smart-Route ({'deep' if is_deep else 'fast'})"
@@ -215,7 +217,43 @@ def idle_watchdog():
 class RouterHandler(http.server.BaseHTTPRequestHandler):
     """HTTP request handler providing unified model endpoints, auto-switching, and streaming proxy."""
     def do_GET(self): self.forward("GET")
-    def do_POST(self): self.forward("POST")
+    def do_POST(self):
+        # --- IDEOGRAM /v1/images/generations HOOK ---
+        if self.path.rstrip("/") == "/v1/images/generations":
+            import base64, subprocess, time, tempfile, os
+            length = int(self.headers.get("Content-Length", 0))
+            body = json.loads(self.rfile.read(length).decode("utf-8")) if length else {}
+            prompt = body.get("prompt", "")
+            size = body.get("size", "1024x1024")
+            resp_fmt = body.get("response_format", "b64_json")
+            try:
+                w, h = [int(x) for x in size.lower().split("x")]
+                w, h = max(256, (w // 16) * 16), max(256, (h // 16) * 16)
+            except Exception:
+                w, h = 1024, 1024
+            tmp_png = tempfile.mktemp(prefix="ideogram_api_", suffix=".png")
+            try:
+                subprocess.run(["ideogram-gen", prompt, "-W", str(w), "-H", str(h), "-o", tmp_png, "--idle-timeout", "300"], check=True, timeout=240)
+                with open(tmp_png, "rb") as f:
+                    raw = f.read()
+                item = {"b64_json": base64.b64encode(raw).decode("ascii")} if resp_fmt == "b64_json" else {"url": f"file://{tmp_png}"}
+                if resp_fmt == "b64_json":
+                    os.remove(tmp_png)
+                out = json.dumps({"created": int(time.time()), "data": [item]}).encode("utf-8")
+                self.send_response(200)
+                self.send_header("Content-Type", "application/json")
+                self.send_header("Content-Length", str(len(out)))
+                self.end_headers()
+                self.wfile.write(out)
+            except Exception as e:
+                err = json.dumps({"error": {"message": str(e)}}).encode("utf-8")
+                self.send_response(500)
+                self.send_header("Content-Type", "application/json")
+                self.send_header("Content-Length", str(len(err)))
+                self.end_headers()
+                self.wfile.write(err)
+            return
+        self.forward("POST")
     def is_up(self, port):
         try: urllib.request.urlopen(f"http://localhost:{port}/v1/models", timeout=0.3); return True
         except Exception: return False
@@ -230,6 +268,19 @@ class RouterHandler(http.server.BaseHTTPRequestHandler):
         if not target_prof and force_restart:
             target_prof, _ = resolve_profile(cfg, get_active_profile_id(cfg))
         if not target_prof: return True, "", body
+        # Sticky guard: while another chat is actively generating on the running
+        # model (ACTIVE_REQUESTS counts in-flight requests EXCLUDING this one --
+        # it is incremented only after this call returns), follow that model
+        # instead of switching. Prevents endless thrashing between chats.
+        if req_model.strip().lower() in ("auto", "auto-code") and not force_restart:
+            with REQ_LOCK: busy_now = ACTIVE_REQUESTS > 0
+            if busy_now:
+                active_id = (get_active_profile_id(cfg) or "").lower()
+                by_id_sticky = {p["id"].lower(): p for p in cfg.get("profiles", [])}
+                active_prof = by_id_sticky.get(active_id)
+                if active_prof and target_prof["id"] != active_prof["id"]:
+                    target_prof = active_prof
+                    auto_reason = "Sticky: laufendem Chat folgen (Modell bleibt)"
         if req_model.strip().lower() in ("auto", "auto-code") or auto_reason:
             payload_obj["model"] = target_prof["id"]
             body = json.dumps(payload_obj).encode("utf-8")
