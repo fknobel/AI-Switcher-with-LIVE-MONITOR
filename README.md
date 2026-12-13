@@ -1,9 +1,15 @@
-# AI-Switcher with LIVE-MONITOR (`v1.20`)
+# AI-Switcher with LIVE-MONITOR (`v1.20.1`)
 
 A lightweight, zero-overhead **Local AI Model Switcher, Smart Auto-Switching Reverse-Proxy Router, System-Tray Applet, Modern GTK3 Control Center, VS Code Auto-Configurator, and Real-Time Terminal Monitor** built and tested on **Ubuntu 26.04 LTS** for Linux workstations running **llama.cpp** and **Strata Engine** side by side.
 
 Designed and battle-tested on an **HP Z840 Dual-Xeon Workstation** with **256 GB ECC RAM** and an **NVIDIA RTX 3090 (24 GB VRAM)** for seamless agentic coding workflows (VS Code / Cline / Continue) at **210–350+ tokens/sec** — while remaining fully portable and auto-configured for any **single-socket or multi-socket** Linux GPU workstation.
 
+
+## What's New in v1.20.1 (Test Suite Alignment & Ideogram Coverage)
+
+- **test_16 aligned with the fix06 routing spec:** agentic tool catalogs no longer force deep-profile routing (depth = explicit task keywords only, because agent clients attach tool catalogs to every request). The suite now asserts `tools → fast` and `keyword → deep` instead of the removed `tools → deep` behavior.
+- **New test_27 (Ideogram 4.6 integration):** offline functional test of `ideogram-gen` (`build_wf` graph with the bench-verified 12-step profile and ReferenceLatent edit chain), wrapper presence/exec-bit/compile guards, `/v1/images/generations` hook needles (16-px snap, b64_json default), and the ai-switch comfyui engine path.
+- Suite docstring version bumped. No config-schema change — `CONFIG_VERSION` stays `1.10`.
 
 ## What's New in v1.20 (Ideogram 4.6 Dev Integration, `/v1/images` API & Stack Tuning)
 

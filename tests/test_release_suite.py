@@ -1,8 +1,8 @@
 #!/usr/bin/env python3
 """
-Automated pre-release test suite for AI-Switcher and RTX Linux Tray (v1.10).
+Automated pre-release test suite for AI-Switcher and RTX Linux Tray (v1.20.1).
 Covers syntax, portable single/multi-socket topology, VRAM guard, smart routing,
-slot caching, and tray single-instance locking.
+slot caching, tray single-instance locking, and Ideogram 4.6 image integration.
 """
 import os, sys, json, tempfile, unittest, threading, urllib.request, py_compile
 from unittest import mock
@@ -184,8 +184,14 @@ class TestReleaseSuite(unittest.TestCase):
         p_fast, r_fast = ai_router.resolve_profile(cfg, "auto-code", {"messages": [{"role": "user", "content": "Hello"}]})
         self.assertEqual(p_fast["id"], "qwen4-strata")
         self.assertIn("fast", r_fast)
-        # Tool call on auto-code -> deep_profile (gemma4-31b)
-        p_deep, r_deep = ai_router.resolve_profile(cfg, "auto-code", {"messages": [{"role": "user", "content": "Fix bug"}], "tools": [{"type": "function"}]})
+        # fix06 spec: agentic tool catalogs must NOT force deep routing -- clients
+        # (Hermes, Cline, ...) attach tools + reasoning flags to EVERY request, so
+        # has_tools-based depth detection caused endless switch thrashing.
+        p_tools, r_tools = ai_router.resolve_profile(cfg, "auto-code", {"messages": [{"role": "user", "content": "Fix bug"}], "tools": [{"type": "function"}]})
+        self.assertEqual(p_tools["id"], "qwen4-strata")
+        self.assertIn("fast", r_tools)
+        # Explicit task keyword -> deep_profile (gemma4-31b)
+        p_deep, r_deep = ai_router.resolve_profile(cfg, "auto-code", {"messages": [{"role": "user", "content": "Refactor this module"}]})
         self.assertEqual(p_deep["id"], "gemma4-31b")
         self.assertIn("deep", r_deep)
         # Proactive context overflow on deepseek-r1 (16k max) -> long_context_profile (gpt120b)
@@ -343,6 +349,40 @@ class TestReleaseSuite(unittest.TestCase):
             fd3 = tray.acquire_single_instance_lock(lock_p)
             self.assertIsNotNone(fd3)
             os.close(fd3)
+
+    def test_27_ideogram46_integration(self):
+        # Wrapper: present (repo scripts/ or system install), executable, compiles
+        wrapper = next((p for p in (os.path.join(BASE_DIR, "ideogram-gen"),
+                                    "/usr/local/bin/ideogram-gen") if os.path.exists(p)), None)
+        self.assertIsNotNone(wrapper, "ideogram-gen wrapper not found (BASE_DIR or /usr/local/bin)")
+        self.assertTrue(os.access(wrapper, os.X_OK), "ideogram-gen is not executable")
+        py_compile.compile(wrapper, cfile=os.path.join(tempfile.mkdtemp(), "ideogram-gen.pyc"), doraise=True)
+        with open(wrapper) as f:
+            wsrc = f.read()
+        for needle in ("fcntl.flock", "--idle-timeout", "ai-switch", "ReferenceLatent", "ideogram46"):
+            self.assertIn(needle, wsrc)
+        # Workflow builder: offline functional test of the bench-verified 4.6 profile
+        ig = load_mod("ideogram_gen", wrapper)
+        wf = ig.build_wf("test prompt", 1024, 1024, 7, "t")
+        types = {n["class_type"] for n in wf.values()}
+        self.assertTrue({"UNETLoader", "CLIPLoader", "VAELoader", "Ideogram4Scheduler",
+                         "SamplerCustomAdvanced", "EmptyFlux2LatentImage", "SaveImage"} <= types)
+        self.assertEqual(wf["15"]["inputs"]["steps"], 12)
+        self.assertEqual((wf["15"]["inputs"]["width"], wf["15"]["inputs"]["height"]), (1024, 1024))
+        self.assertEqual(wf["11"]["inputs"]["noise_seed"], 7)
+        wf_ref = ig.build_wf("p", 512, 512, 1, "t", refs=["/tmp/x.png"])
+        self.assertIn("ReferenceLatent", {n["class_type"] for n in wf_ref.values()})
+        self.assertEqual(wf_ref["12"]["inputs"]["conditioning"], ["31", 0])
+        # Router: OpenAI-compatible image endpoint with 16-px snapping + b64 default
+        with open(os.path.join(BASE_DIR, "ai-router.py")) as f:
+            rsrc = f.read()
+        for needle in ("/v1/images/generations", "(w // 16) * 16", "b64_json", "ideogram-gen"):
+            self.assertIn(needle, rsrc)
+        # ai-switch: comfyui engine path (unit regen, port default, VRAM whitelist)
+        with open(os.path.join(BASE_DIR, "ai-switch")) as f:
+            ssrc = f.read()
+        for needle in ('"comfyui"', "ai-comfyui", "8188", "ideogram-comfy"):
+            self.assertIn(needle, ssrc)
 
 if __name__ == "__main__":
     unittest.main(verbosity=2)
