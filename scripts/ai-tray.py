@@ -52,16 +52,19 @@ _GPU_CACHE = {}
 _GPU_LOG_TS = [0.0]
 
 def get_gpu():
-    # nvidia-smi can be slow on this host (NVML init / busy GPU): the old
-    # 1-s timeout fell back to fake zeros (VRAM 0.0/24.0 GB). 8 s covers the
-    # slow path, the last good reading is cached and reused on failure, and
-    # errors are logged (rate-limited) to ~/ai-tray-gpu-error.log instead of
-    # being swallowed silently.
+    # Root cause of the fake-zeros bug (13.12.): temperature.gpu arrives as
+    # '48.28' on this driver and bare int(t) raised ValueError on EVERY poll —
+    # the except branch then returned fake zeros (old) / '--' (v1204b). Fixed
+    # by float parsing below; kept for robustness: 8 s timeout, last-good
+    # cache, rate-limited error log to ~/ai-tray-gpu-error.log.
     try:
         smi = shutil.which("nvidia-smi") or "/usr/bin/nvidia-smi"
         out = subprocess.check_output([smi, "--query-gpu=utilization.gpu,memory.used,memory.total,temperature.gpu", "--format=csv,noheader,nounits"], text=True, timeout=8).strip()
         u, mu, mt, t = [x.strip() for x in out.split(",")]
-        _GPU_CACHE.update(u=int(u), mu=round(int(mu) / 1024, 1), mt=round(int(mt) / 1024, 1), t=int(t))
+        # this driver reports temperature.gpu with decimals ('48.28'): parse via
+        # float — the old bare int(t) raised ValueError on EVERY poll (fake zeros
+        # before, '--' since v1204b; see ~/ai-tray-gpu-error.log 13.12. 08:07+)
+        _GPU_CACHE.update(u=int(float(u)), mu=round(float(mu) / 1024, 1), mt=round(float(mt) / 1024, 1), t=round(float(t)))
     except Exception as e:
         if time.time() - _GPU_LOG_TS[0] > 30:
             _GPU_LOG_TS[0] = time.time()
