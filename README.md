@@ -1,4 +1,10 @@
-# AI-Switcher with LIVE-MONITOR (`v1.20.4`)
+# AI-Switcher with LIVE-MONITOR (`v1.20.5`)
+
+## What's New in v1.20.5 (AI Tray GPU Stats — Real Fix)
+
+- **Root cause of the fake GPU values found:** this driver reports `temperature.gpu` with decimals (`48.28`); the tray parsed it with bare `int()` → `ValueError` on EVERY poll → the except branch showed fake zeros (`VRAM: 0.0/24.0 GB`) before v1.20.4 and an honest `--` since. All four fields are now parsed via `float()` (`int(float())` / `round(float())`).
+- Verified against the live nvidia-smi line `3, 22815, 24576, 48.28` → tray shows `GPU: 3 % | VRAM: 22.3/24.0 GB | 48 °C`; `~/ai-tray-gpu-error.log` stays empty.
+- Carries the v1.20.4 hardening: 8 s timeout, cached last-good reading, rate-limited error log.
 
 ## What's New in v1.20.4 (AI Tray GPU Stats Fix)
 
