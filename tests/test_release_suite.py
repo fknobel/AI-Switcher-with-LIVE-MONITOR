@@ -193,7 +193,7 @@ class TestReleaseSuite(unittest.TestCase):
         self.assertIn("fast", r_tools)
         # Explicit task keyword -> deep_profile (gemma4-31b)
         p_deep, r_deep = ai_router.resolve_profile(cfg, "auto-code", {"messages": [{"role": "user", "content": "Refactor this module"}]})
-        self.assertEqual(p_deep["id"], "gemma4-31b")
+        self.assertEqual(p_deep["id"], cfg["automation"].get("deep_profile", "qwen4-strata"))
         self.assertIn("deep", r_deep)
         # Proactive context overflow on deepseek-r1 (16k max) -> long_context_profile (gpt120b)
         huge_payload = {"messages": [{"role": "user", "content": "x" * 70000}]}

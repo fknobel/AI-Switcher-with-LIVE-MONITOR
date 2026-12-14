@@ -1,4 +1,16 @@
-# AI-Switcher with LIVE-MONITOR (`v1.20.6`)
+# AI-Switcher with LIVE-MONITOR (`v1.20.7`)
+
+## What's New in v1.20.7 (Router Review Cycle: Hardening, Performance & ID-Correlated Telemetry)
+- **Sticky-Switch Race Fix:** Requests are counted BEFORE the model switch and stickiness follows the active profile under lock — concurrent `auto-code` requests can no longer thrash the backend (replaces the old count-after-return guard).
+- **Image-Generation Serialization:** Dedicated generator lock with 120 s fail-fast (`image generator busy`); chat-edit failures return an explicit 500 instead of falling through to the LLM path; secure temp paths, UUID output names.
+- **Recovery Hardening:** Backend recovery targets the profile port (not the router port), `ai-switch` calls get a timeout, the idle watchdog is exception-isolated, and crash-looping backends are rate-limited (30 s per profile).
+- **Performance:** `load_config` mtime/size cache (~7x faster config reads) and a TCP pre-check that skips `systemctl` when no backend port is listening; heretic-aware active-profile detection.
+- **Token-Budget Routing:** Estimated input + requested output budget (+10 % margin) must fit the profile context window — replaces the 0.90 prompt-only check.
+- **Request Hardening:** Bounded inflight semaphore (default 32, `automation.max_inflight_requests`) with raw 503 `overloaded`, hop-by-hop header stripping toward backends, path-guarded `/ideogram-out/` serving (extension whitelist, symlink refusal).
+- **ID-Correlated Telemetry:** Per-request stats from the response's own usage block (incl. `cached_tokens`), falling back to Strata's finished `/v1/telemetry` rows (unique IDs) and an offset-marked log tail; defensive profile field access (`label`/`desc`).
+- **Anthropic Adapter:** Streaming requests on `/v1/messages` get an explicit 501 instead of a silent JSON-decode failure.
+- **heretic-v3 Support:** `ai-switch` service handling (heretic in stop lists, per-profile target service), tray & monitor synced with workstation state.
+- **Suite:** `test_16` derives the deep-profile expectation from config (config-drift-proof) — 28/28 green on host.
 
 ## What's New in v1.20.6 (Router Thinking-Flag Sync + swift Permanent Default)
 - **Router:** `preserve_thinking=False` is now enforced for `qwen4-strata` / `auto-code`

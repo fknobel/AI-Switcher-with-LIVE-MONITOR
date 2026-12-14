@@ -240,13 +240,15 @@ class AITrayApp:
             self.lbl_gpu.set_label("GPU: -- | VRAM: -- | --°C")
         else:
             self.lbl_gpu.set_label(f"GPU: {u}% | VRAM: {mu}/{mt} GB | {temp}°C")
-        s_act = subprocess.call(["systemctl", "is-active", "--quiet", cfg["services"]["strata"]]) == 0
+        h_svc = cfg["services"].get("strata_heretic", "heretic-strata")
+        h_act = subprocess.call(["systemctl", "is-active", "--quiet", h_svc]) == 0
+        s_act = (subprocess.call(["systemctl", "is-active", "--quiet", cfg["services"]["strata"]]) == 0) or h_act
         l_act = subprocess.call(["systemctl", "is-active", "--quiet", cfg["services"]["llamacpp"]]) == 0
         c_act = subprocess.call(["systemctl", "is-active", "--quiet", cfg.get("services", {}).get("comfyui", "ai-comfyui")]) == 0
         if s_act:
-            st = read_strata_stats(cfg["paths"]["strata_log"])
+            st = read_strata_stats(("/mnt/programme/Local_Ai/strata/repo/terminal/strata-heretic-v3-qwen4-35b-hybrid.log" if h_act else cfg["paths"]["strata_log"]))
             self.ind.set_icon_full(ensure_svg(cfg["paths"]["icons_dir"], "35XL", "#10b981"), "Strata")
-            self.lbl_model.set_label("Active: Qwen4-35B XL (Strata :8081)")
+            self.lbl_model.set_label("Active: Heretic v3 35B XL (Strata :8081)" if h_act else "Active: Qwen4-35B XL (Strata :8081)")
             if st:
                 live = f"⚡ {st['last_tg']:.1f} | " if (u or 0) > 25 else ""
                 self.lbl_tg.set_label(f"TG: {live}Min {st['tg'][0]:.1f} / Ø {st['tg'][1]:.1f} / Max {st['tg'][2]:.1f} Tok/s")

@@ -3,12 +3,17 @@
 Unified OpenAI/Anthropic local AI gateway with automatic model switching,
 proactive context-length routing, task-based routing, SSE telemetry, and auto-recovery.
 """
-import http.server, socketserver, urllib.request, urllib.error, os, re, json, time, subprocess, threading
+import http.server, socketserver, urllib.request, urllib.error, os, re, json, time, subprocess, threading, tempfile, uuid, socket
 from ai_config import load_config
 
-LOG_LOCK, SWITCH_LOCK, REQ_LOCK = threading.Lock(), threading.Lock(), threading.Lock()
+LOG_LOCK, SWITCH_LOCK, REQ_LOCK, GEN_LOCK = threading.Lock(), threading.Lock(), threading.Lock(), threading.Lock()
+# Hop-by-hop/proxy headers must not be relayed; Accept-Encoding stripped so backends
+# answer uncompressed and extract_telemetry can parse the response.
+_HOP_HEADERS = {"host", "content-length", "connection", "proxy-connection", "proxy-authorization",
+                "proxy-authenticate", "te", "trailer", "transfer-encoding", "upgrade", "keep-alive", "accept-encoding"}
+MAX_INFLIGHT = 32  # concurrent request cap; overridden from cfg (automation.max_inflight_requests) at startup
 ACTIVE_LOG = {"dir": None, "key": None, "path": None}
-LAST_ACTIVITY, ACTIVE_REQUESTS = time.time(), 0
+LAST_ACTIVITY, ACTIVE_REQUESTS, LAST_RECOVERY = time.time(), 0, {}
 RE_STRATA = re.compile(r'prompt (\d+) tokens = (\d+) reused \+ (\d+) read in (\d+) ms \((\d+(?:\.\d+)?) tok/s\),\s*(\d+) generated in (\d+) ms \((\d+(?:\.\d+)?) tok/s\)')
 
 def notify_desktop(cfg, title, msg):
@@ -20,6 +25,26 @@ def notify_desktop(cfg, title, msg):
 def slugify(txt):
     """Normalize arbitrary strings into filesystem-safe log identifiers."""
     return re.sub(r'[^a-zA-Z0-9._-]+', '-', (txt or "unknown").strip()).strip('-').lower()[:48] or "unknown"
+
+def backend_port(cfg, profile):
+    """Resolve backend port for a profile; any 'strata*' engine shares the Strata port."""
+    eng = str((profile or {}).get("engine", "")).lower()
+    return cfg["ports"]["strata" if eng.startswith("strata") else "llamacpp"]
+
+def secure_temp_path(prefix, suffix):
+    """Atomic temp path via mkstemp (fd closed immediately; caller writes/overwrites)."""
+    fd, path = tempfile.mkstemp(prefix=prefix, suffix=suffix)
+    os.close(fd)
+    return path
+
+GEN_QUEUE_TIMEOUT = 120  # max seconds a request may wait for the image generator
+
+def run_ideogram(cmd):
+    """Run ideogram-gen exclusively (single GPU); fail fast instead of queueing behind a stuck job."""
+    global LAST_ACTIVITY
+    if not GEN_LOCK.acquire(timeout=GEN_QUEUE_TIMEOUT): raise RuntimeError("image generator busy, retry later")
+    try: subprocess.run(cmd, check=True, timeout=660)
+    finally: GEN_LOCK.release(); LAST_ACTIVITY = time.time()
 
 def estimate_prompt_tokens(payload_obj):
     """Estimate input token count from OpenAI chat payload (~3.5 chars per token)."""
@@ -65,7 +90,7 @@ def resolve_profile(cfg, model_name, payload_obj=None):
     if not target:
         for p in profiles:
             aliases = [str(a).strip().lower() for a in p.get("aliases", [])]
-            if q in (p["id"].lower(), p["label"].lower(), p["desc"].lower(), *aliases):
+            if q in (p["id"].lower(), str(p.get("label", "")).lower(), str(p.get("desc", "")).lower(), *aliases):
                 target = p
                 break
 
@@ -73,21 +98,41 @@ def resolve_profile(cfg, model_name, payload_obj=None):
     if target and payload_obj and auto.get("auto_route_context_enabled", True):
         est_tok = estimate_prompt_tokens(payload_obj)
         max_ctx = int(target.get("max_context", 32768))
-        if est_tok > int(max_ctx * 0.90):
+        # Reserve a response budget: requested output tokens (default 2048) plus a
+        # 10% safety margin must fit into max_context -- not just the prompt.
+        # (Replaces the old bare "est_tok > 0.90 * max_ctx" prompt-only check.)
+        try: want_out = int(payload_obj.get("max_tokens") or payload_obj.get("max_completion_tokens") or 2048)
+        except (TypeError, ValueError): want_out = 2048
+        if int((est_tok + want_out) * 1.1) > max_ctx:
             lc_id = auto.get("long_context_profile", "").lower()
             lc_prof = by_id.get(lc_id)
             if lc_prof and lc_prof["id"] != target["id"] and int(lc_prof.get("max_context", 32768)) > max_ctx:
                 target = lc_prof
-                reason = f"Context-Auto-Route (~{est_tok} tok > {max_ctx})"
+                reason = f"Context-Auto-Route (~{est_tok}+{want_out} tok > {max_ctx})"
 
     return target, reason
 
+def _tcp_up(port, timeout=0.05):
+    """Cheap listening check (no HTTP round-trip) to pre-filter systemd queries."""
+    try:
+        with socket.create_connection(("127.0.0.1", int(port)), timeout=timeout): return True
+    except OSError: return False
+
 def get_active_profile_id(cfg):
-    """Query systemd to identify which profile ID is currently running."""
-    for eng_key, svc_key in (("strata", "strata"), ("llamacpp", "llamacpp")):
-        svc = cfg["services"][svc_key]
+    """Identify the running profile ID. TCP pre-check first: systemd is only
+    queried for services whose backend port is actually listening (saves 2-3
+    subprocess spawns per request while idle). Trade-off: a service that is
+    active but still loading (port not up yet) reports as None for that window."""
+    p_strata, p_llama = cfg["ports"]["strata"], cfg["ports"]["llamacpp"]
+    strata_up, llama_up = _tcp_up(p_strata), _tcp_up(p_llama)
+    if not strata_up and not llama_up: return None
+    for eng_key, svc_key in (("strata_heretic", "strata_heretic"), ("strata", "strata"), ("llamacpp", "llamacpp")):
+        if not (llama_up if eng_key == "llamacpp" else strata_up): continue
+        svc = cfg["services"].get(svc_key)
+        if not svc: continue
         try:
             if subprocess.check_output(["systemctl", "is-active", svc], text=True, stderr=subprocess.DEVNULL, timeout=0.5).strip() != "active": continue
+            if eng_key == "strata_heretic": return "heretic-v3"
             if eng_key == "strata": return "qwen4-strata"
             desc = subprocess.check_output(["systemctl", "show", "-p", "Description", "--value", svc], text=True, timeout=0.5).strip()
             for p in cfg.get("profiles", []):
@@ -106,13 +151,82 @@ def detect_engine_model(cfg, target_port, req_body):
         except Exception: pass
     return engine, slugify(model or ("qwen4-35xl" if engine == "strata" else "model"))
 
-def extract_telemetry(cfg, target_port, resp_bytes):
-    """Parse token counts and tokens/sec speeds from Strata logs or llama.cpp SSE/JSON responses."""
+TELEM_SEEN = {}  # insertion-ordered set of already-attributed Strata telemetry row IDs
+TELEM_LOCK = threading.Lock()
+
+def fetch_strata_telemetry(cfg, timeout=0.5):
+    """Pull per-request rows from Strata's read-only /v1/telemetry contract.
+    Rows carry unique IDs, so returning only UNSEEN rows removes the shared-log
+    attribution race (older rows can never be re-counted)."""
+    try:
+        r = urllib.request.urlopen(f"http://localhost:{cfg['ports']['strata']}/v1/telemetry", timeout=timeout)
+        # only finished rows count: in-flight rows (state reading/decoding) carry zeros
+        rows = [r for r in (json.loads(r.read().decode("utf-8", errors="ignore")).get("recent") or [])[-8:]
+                if float(r.get("elapsed_s") or r.get("duration_s") or 0) > 0]
+        fresh = []
+        with TELEM_LOCK:
+            for row in rows:
+                rid = str(row.get("id") or "")
+                if rid and rid not in TELEM_SEEN:
+                    TELEM_SEEN[rid] = True
+                    fresh.append(row)
+            while len(TELEM_SEEN) > 512:  # bounded memory
+                TELEM_SEEN.pop(next(iter(TELEM_SEEN)))
+        return fresh
+    except Exception:
+        return None
+
+def _usage_from_response(resp_bytes):
+    """Extract usage counts (incl. cached_tokens details) from a streaming or plain OpenAI-style response."""
+    if not resp_bytes: return None
+    try:
+        for line in reversed(resp_bytes.decode("utf-8", errors="ignore").splitlines()):
+            s = line[6:].strip() if line.startswith("data: ") else line.strip()
+            if not s.startswith("{"): continue
+            u = json.loads(s).get("usage")
+            if isinstance(u, dict) and "prompt_tokens" in u:
+                pt = int(u.get("prompt_tokens") or 0)
+                cached = int((u.get("prompt_tokens_details") or {}).get("cached_tokens") or 0)
+                return {"in_cached": min(cached, pt), "in_new": max(0, pt - cached), "out_tok": int(u.get("completion_tokens") or 0)}
+    except Exception:
+        pass
+    return None
+
+def strata_log_pos(cfg):
+    """End-of-file offset of the Strata log — captured before a request as attribution mark."""
+    try: return os.path.getsize(cfg["paths"]["strata_log"])
+    except OSError: return 0
+
+def extract_telemetry(cfg, target_port, resp_bytes, since=0, duration_s=0.0):
+    """Parse token counts and tokens/sec speeds from Strata logs or llama.cpp SSE/JSON responses.
+    Strata rows come from /v1/telemetry (ID-correlated) when reachable; the log-tail
+    path with `since` (offset at request start) is the fallback and only narrows the race."""
+    if target_port == cfg["ports"]["strata"]:
+        # 1) usage from this response (exact, race-free, incl. cached_tokens);
+        # 2) finished /v1/telemetry row (ID-correlated, adds true tok_s); 3) log tail.
+        u = _usage_from_response(resp_bytes)
+        row = None
+        if not u:
+            fresh = fetch_strata_telemetry(cfg)
+            if fresh: row = fresh[-1]
+        if u or row:
+            if row:
+                pt, pr = int(row.get("prompt_tokens") or 0), int(row.get("prompt_read") or 0)
+                el = float(row.get("elapsed_s") or 0.0)
+                return {"tg_tok_s": round(float(row.get("tok_s") or 0.0), 2), "pp_tok_s": 0.0,
+                        "in_cached": min(pr, pt), "in_new": max(0, pt - pr), "out_tok": int(row.get("generated") or 0),
+                        "tg_ms": round(el * 1000.0, 1), "pp_ms": 0.0}
+            tg = round(u["out_tok"] / duration_s, 2) if (u["out_tok"] and duration_s > 0) else 0.0
+            return {"tg_tok_s": tg, "pp_tok_s": 0.0, "in_cached": u["in_cached"], "in_new": u["in_new"],
+                    "out_tok": u["out_tok"], "tg_ms": round(duration_s * 1000.0, 1), "pp_ms": 0.0}
     slog = cfg["paths"]["strata_log"]
     if target_port == cfg["ports"]["strata"] and os.path.exists(slog):
         try:
             with open(slog, "rb") as f:
-                f.seek(0, os.SEEK_END); f.seek(max(0, f.tell() - 16384))
+                f.seek(0, os.SEEK_END); end = f.tell()
+                start = max(0, end - 16384)
+                if since > start: start = min(since, end)
+                f.seek(start)
                 for l in reversed(f.read().decode(errors="ignore").splitlines()):
                     if "generated in" in l and (m := RE_STRATA.search(l)):
                         _, ru, rd, pm, pt, gt, gm, tt = m.groups()
@@ -163,7 +277,7 @@ def update_index(log_dir, filename, log_path, engine, model, ts, tele):
     with open(idx_path + ".tmp", "w", encoding="utf-8") as f: json.dump(idx, f, indent=2, ensure_ascii=False)
     os.replace(idx_path + ".tmp", idx_path)
 
-def write_log(cfg, target_port, method, path, req_body, status, resp_bytes, duration_s):
+def write_log(cfg, target_port, method, path, req_body, status, resp_bytes, duration_s, tele_since=0):
     """Append request/response telemetry to size-rotated JSONL log files."""
     with LOG_LOCK:
         try:
@@ -175,7 +289,7 @@ def write_log(cfg, target_port, method, path, req_body, status, resp_bytes, dura
                 cur = os.path.join(log_dir, f"ai_log_{time.strftime('%Y-%m-%d_%H-%M-%S')}_{engine}_{model}.jsonl")
                 ACTIVE_LOG.update({"dir": log_dir, "key": key, "path": cur})
             ts = time.strftime("%Y-%m-%d %H:%M:%S")
-            tele = extract_telemetry(cfg, target_port, resp_bytes) if status == 200 else None
+            tele = extract_telemetry(cfg, target_port, resp_bytes, since=tele_since, duration_s=duration_s) if status == 200 else None
             entry = {"timestamp": ts, "engine": engine, "model": model, "method": method, "path": path, "status": status,
                      "duration_sec": round(duration_s, 3), "telemetry": tele,
                      "request": req_body.decode("utf-8", errors="replace") if req_body else None,
@@ -208,11 +322,15 @@ def idle_watchdog():
     """Background daemon that stops active models after idle_timeout_min of inactivity."""
     while True:
         time.sleep(30)
-        cfg = load_config()
-        timeout_min = float(cfg.get("hardware", {}).get("idle_timeout_min", 0))
-        if timeout_min > 0 and ACTIVE_REQUESTS == 0 and (time.time() - LAST_ACTIVITY) >= timeout_min * 60:
-            if get_active_profile_id(cfg):
-                subprocess.run([os.path.join(cfg["paths"]["base_dir"], "ai-switch"), "off"], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+        try:  # one bad iteration (half-written config.json, ai-switch hang) must not kill the thread
+            cfg = load_config()
+            timeout_min = float(cfg.get("hardware", {}).get("idle_timeout_min", 0))
+            if timeout_min > 0 and ACTIVE_REQUESTS == 0 and not GEN_LOCK.locked() and (time.time() - LAST_ACTIVITY) >= timeout_min * 60:
+                with SWITCH_LOCK:  # re-check under the switch lock: a request may have registered meanwhile
+                    with REQ_LOCK: idle = ACTIVE_REQUESTS == 0
+                    if idle and get_active_profile_id(cfg):
+                        subprocess.run([os.path.join(cfg["paths"]["base_dir"], "ai-switch"), "off"], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, timeout=120)
+        except Exception as e: print(f"[WATCHDOG-ERR] {e}", flush=True)
 
 class RouterHandler(http.server.BaseHTTPRequestHandler):
     """HTTP request handler providing unified model endpoints, auto-switching, and streaming proxy."""
@@ -221,7 +339,8 @@ class RouterHandler(http.server.BaseHTTPRequestHandler):
             import os
             fname = os.path.basename(self.path.split("?", 1)[0])
             fpath = os.path.join("/mnt/programme/Local_Ai/ideogram-comfy/ComfyUI/output", fname)
-            if os.path.isfile(fpath):
+            # Only real image files from the output dir; refuse symlinks (no exotic file delivery).
+            if fname.lower().endswith((".png", ".jpg", ".jpeg", ".webp", ".gif")) and os.path.isfile(fpath) and not os.path.islink(fpath):
                 data = open(fpath, "rb").read()
                 self.send_response(200)
                 self.send_header("Content-Type", "image/png")
@@ -260,14 +379,14 @@ class RouterHandler(http.server.BaseHTTPRequestHandler):
                 w, h = [max(256, (int(x) // 16) * 16) for x in size.lower().split("x")]
             except Exception:
                 w, h = 1024, 1024
-            src_png = tempfile.mktemp(prefix="ideogram_src_", suffix=".png")
-            out_png = tempfile.mktemp(prefix="ideogram_edit_", suffix=".png")
+            src_png = secure_temp_path("ideogram_src_", ".png")
+            out_png = os.path.join(tempfile.gettempdir(), f"ideogram_edit_{uuid.uuid4().hex}.png")
             try:
                 cmd = ["ideogram-gen", prompt, "-W", str(w), "-H", str(h), "-o", out_png, "--idle-timeout", "300"]
                 if img_bytes:
                     open(src_png, "wb").write(img_bytes)
                     cmd.extend(["-r", src_png])
-                subprocess.run(cmd, check=True, timeout=660)
+                run_ideogram(cmd)
                 raw = open(out_png, "rb").read()
                 out = json.dumps({"created": int(time.time()), "data": [{"b64_json": base64.b64encode(raw).decode("ascii")}]}).encode("utf-8")
                 self.send_response(200)
@@ -311,17 +430,17 @@ class RouterHandler(http.server.BaseHTTPRequestHandler):
                     if clean_prompt.lower().startswith("/edit"):
                         clean_prompt = clean_prompt[5:].strip()
                     src_files = []
-                    out_name = f"edit_{int(time.time())}.png"
+                    out_name = f"edit_{uuid.uuid4().hex}.png"
                     out_png = os.path.join("/mnt/programme/Local_Ai/ideogram-comfy/ComfyUI/output", out_name)
                     try:
                         cmd = ["ideogram-gen", clean_prompt or "Edit image as requested", "-o", out_png, "--idle-timeout", "300"]
                         for u in img_urls[-2:]:
                             if u.startswith("data:image") and "," in u:
-                                sp = tempfile.mktemp(prefix="ideogram_ref_", suffix=".png")
+                                sp = secure_temp_path("ideogram_ref_", ".png")
+                                src_files.append(sp)  # register first: cleanup must cover decode errors too
                                 open(sp, "wb").write(base64.b64decode(u.split(",", 1)[1]))
-                                src_files.append(sp)
                                 cmd.extend(["-r", sp])
-                        subprocess.run(cmd, check=True, timeout=660)
+                        run_ideogram(cmd)
                         img_url = "http://127.0.0.1:" + f"8085/ideogram-out/{out_name}"
                         md_reply = f"![Ideogram 4.6 Edit]({img_url})"
                         cid = f"chatcmpl-{int(time.time())}"
@@ -343,6 +462,12 @@ class RouterHandler(http.server.BaseHTTPRequestHandler):
                             self.send_header("Content-Length", str(len(out)))
                             self.end_headers()
                             self.wfile.write(out)
+                    except Exception as e:  # never fall through to the LLM path (model switch + image blocks to a text backend)
+                        err = json.dumps({"error": {"message": f"image edit failed: {e}", "type": "image_edit_error"}}).encode()
+                        try:
+                            self.send_response(500); self.send_header("Content-Type", "application/json"); self.send_header("Content-Length", str(len(err)))
+                            self.end_headers(); self.wfile.write(err)
+                        except Exception: pass
                     finally:
                         for f in src_files:
                             if os.path.exists(f): os.remove(f)
@@ -372,9 +497,9 @@ class RouterHandler(http.server.BaseHTTPRequestHandler):
                 w, h = max(256, (w // 16) * 16), max(256, (h // 16) * 16)
             except Exception:
                 w, h = 1024, 1024
-            tmp_png = tempfile.mktemp(prefix="ideogram_api_", suffix=".png")
+            tmp_png = os.path.join(tempfile.gettempdir(), f"ideogram_api_{uuid.uuid4().hex}.png")
             try:
-                subprocess.run(["ideogram-gen", prompt, "-W", str(w), "-H", str(h), "-o", tmp_png, "--idle-timeout", "300"], check=True, timeout=660)
+                run_ideogram(["ideogram-gen", prompt, "-W", str(w), "-H", str(h), "-o", tmp_png, "--idle-timeout", "300"])
                 with open(tmp_png, "rb") as f:
                     raw = f.read()
                 item = {"b64_json": base64.b64encode(raw).decode("ascii")} if resp_fmt == "b64_json" else {"url": f"file://{tmp_png}"}
@@ -409,34 +534,49 @@ class RouterHandler(http.server.BaseHTTPRequestHandler):
         if not target_prof and force_restart:
             target_prof, _ = resolve_profile(cfg, get_active_profile_id(cfg))
         if not target_prof: return True, "", body
-        # Sticky guard: while another chat is actively generating on the running
-        # model (ACTIVE_REQUESTS counts in-flight requests EXCLUDING this one --
-        # it is incremented only after this call returns), follow that model
-        # instead of switching. Prevents endless thrashing between chats.
-        if req_model.strip().lower() in ("auto", "auto-code") and not force_restart:
-            with REQ_LOCK: busy_now = ACTIVE_REQUESTS > 0
-            if busy_now:
-                active_id = (get_active_profile_id(cfg) or "").lower()
-                by_id_sticky = {p["id"].lower(): p for p in cfg.get("profiles", [])}
-                active_prof = by_id_sticky.get(active_id)
-                if active_prof and target_prof["id"] != active_prof["id"]:
-                    target_prof = active_prof
-                    auto_reason = "Sticky: laufendem Chat folgen (Modell bleibt)"
-        if req_model.strip().lower() in ("auto", "auto-code") or auto_reason:
-            payload_obj["model"] = target_prof["id"]
-            body = json.dumps(payload_obj).encode("utf-8")
         eff_reason = reason or auto_reason
         with SWITCH_LOCK:
+            # Recovery cooldown: a crash-looping backend must not be force-restarted
+            # by every client retry; at most one recovery per profile per window.
+            if force_restart:
+                # A thread ahead of us may already have recovered the backend while we waited for
+                # the lock; restarting a healthy backend would kill its in-flight requests.
+                if self.is_up(backend_port(cfg, target_prof)): return True, "", body
+                cooldown = float(cfg.get("automation", {}).get("recovery_cooldown_sec", 30))
+                last = LAST_RECOVERY.get(target_prof["id"])
+                if last is not None and time.monotonic() - last < cooldown:
+                    return False, f"Recovery cooldown active for {target_prof['id']}", body
+                LAST_RECOVERY[target_prof["id"]] = time.monotonic()
+            # Sticky guard runs INSIDE the switch lock (serialized with the switch)
+            # and this request is already counted in ACTIVE_REQUESTS (registered
+            # before switching), so threshold > 1 means "another chat is busy".
+            if req_model.strip().lower() in ("auto", "auto-code") and not force_restart:
+                with REQ_LOCK: busy_now = ACTIVE_REQUESTS > 1
+                if busy_now:
+                    active_id = (get_active_profile_id(cfg) or "").lower()
+                    by_id_sticky = {p["id"].lower(): p for p in cfg.get("profiles", [])}
+                    active_prof = by_id_sticky.get(active_id)
+                    if active_prof and target_prof["id"] != active_prof["id"]:
+                        target_prof = active_prof
+                        auto_reason = "Sticky: laufendem Chat folgen (Modell bleibt)"
+            if req_model.strip().lower() in ("auto", "auto-code") or auto_reason:
+                payload_obj["model"] = target_prof["id"]
+                body = json.dumps(payload_obj).encode("utf-8")
             if not force_restart and get_active_profile_id(cfg) == target_prof["id"]: return True, "", body
             label = f"{target_prof['label']} ({eff_reason})" if eff_reason else target_prof["label"]
             notify_desktop(cfg, "AI-Router Auto-Switch", f"Lade {label}...")
-            res = subprocess.run([os.path.join(cfg["paths"]["base_dir"], "ai-switch"), target_prof["id"], "--no-ide-sync"], capture_output=True, text=True)
-            if res.returncode != 0: return False, (res.stdout + res.stderr).strip() or "Auto-switch failed", body
-            port = cfg["ports"]["strata" if target_prof.get("engine") == "strata" else "llamacpp"]
-            deadline = time.time() + float(cfg.get("automation", {}).get("switch_timeout_sec", 90))
+            sw_timeout = float(cfg.get("automation", {}).get("switch_timeout_sec", 90))
+            try: res = subprocess.run([os.path.join(cfg["paths"]["base_dir"], "ai-switch"), target_prof["id"], "--no-ide-sync"], capture_output=True, text=True, timeout=sw_timeout + 120)
+            except subprocess.TimeoutExpired: res = None  # a hung ai-switch must not hold SWITCH_LOCK forever
+            if res is None or res.returncode != 0:
+                if force_restart: LAST_RECOVERY[target_prof["id"]] = time.monotonic()  # cooldown counts from the END of a failed attempt
+                return False, "ai-switch timed out" if res is None else (res.stdout + res.stderr).strip() or "Auto-switch failed", body
+            port = backend_port(cfg, target_prof)
+            deadline = time.time() + sw_timeout
             while time.time() < deadline:
                 if self.is_up(port): return True, "", body
                 time.sleep(0.5)
+            if force_restart: LAST_RECOVERY[target_prof["id"]] = time.monotonic()
             return False, f"Timeout waiting for {target_prof['id']} on port {port}", body
 
     def ensure_embedding_worker(self, cfg):
@@ -503,54 +643,100 @@ class RouterHandler(http.server.BaseHTTPRequestHandler):
                 self.send_response(503); self.send_header("Content-Type", "application/json"); self.end_headers(); self.wfile.write(payload); return
             self._proxy_request(cfg, method, path, body, False, override_port=int(cfg["ports"].get("embedding", 8082))); return
         is_anthropic = (method == "POST" and path.rstrip("/") == "/v1/messages")
+        if is_anthropic and body:
+            # Anthropic streaming is not implemented downstream: reject explicitly
+            # with 501 instead of failing with a misleading 502 after the proxy read.
+            try:
+                if json.loads(body).get("stream"):
+                    payload = json.dumps({"error": {"message": "Anthropic streaming is not supported", "type": "not_implemented"}}).encode()
+                    self.send_response(501); self.send_header("Content-Type", "application/json"); self.send_header("Content-Length", str(len(payload)))
+                    self.end_headers(); self.wfile.write(payload); return
+            except (ValueError, AttributeError): pass
         if is_anthropic and body: body, path = translate_anthropic_to_openai(body), "/v1/chat/completions"
+        counted = False
         if method == "POST" and body:
             try:
                 rj = json.loads(body.decode("utf-8"))
                 if rj.get("stream") and "stream_options" not in rj:
                     rj["stream_options"] = {"include_usage": True}
-                if rj.get("model") in ("qwen4-strata", "auto-code"):
+                if rj.get("model") in ("qwen4-strata", "auto-code", "heretic-v3"):
                     ctk = rj.get("chat_template_kwargs")
                     if not isinstance(ctk, dict):
                         ctk = {}
                     ctk.setdefault("preserve_thinking", False)
                     rj["chat_template_kwargs"] = ctk
+                if str(rj.get("model", "")).lower() in ("heretic-v3", "heretic", "qwen4-heretic", "qwen4-uncensored"):
+                    rj.setdefault("temperature", 0.8)
+                    rj.setdefault("top_p", 0.95)
+                    rj.setdefault("top_k", 20)
+                    rj.setdefault("min_p", 0.05)
+                    lg = "Respond strictly in the user's language (German or English). Never mix in Chinese characters or foreign words."
+                    msgs = rj.get("messages", [])
+                    if msgs and msgs[0].get("role") == "system" and "Never mix in Chinese" not in msgs[0].get("content", ""):
+                        msgs[0]["content"] += "\n" + lg
+                    elif msgs and msgs[0].get("role") != "system":
+                        msgs.insert(0, {"role": "system", "content": lg})
                 body = json.dumps(rj).encode("utf-8")
             except Exception: pass
-            ok, err_msg, body = self.ensure_requested_model(cfg, body)
+            # Register this request BEFORE model switching so the sticky guard
+            # inside SWITCH_LOCK can see concurrent chats (threshold > 1).
+            with REQ_LOCK: ACTIVE_REQUESTS += 1
+            counted = True
+            try:
+                ok, err_msg, body = self.ensure_requested_model(cfg, body)
+            except Exception:
+                with REQ_LOCK: ACTIVE_REQUESTS = max(0, ACTIVE_REQUESTS - 1)
+                raise
             if not ok:
+                with REQ_LOCK: ACTIVE_REQUESTS = max(0, ACTIVE_REQUESTS - 1)
                 payload = json.dumps({"error": {"message": err_msg, "type": "vram_or_switch_error"}}).encode("utf-8")
                 self.send_response(503); self.send_header("Content-Type", "application/json"); self.end_headers(); self.wfile.write(payload); return
 
-        with REQ_LOCK: ACTIVE_REQUESTS += 1
+        if not counted:
+            with REQ_LOCK: ACTIVE_REQUESTS += 1
         try: self._proxy_request(cfg, method, path, body, is_anthropic)
         finally:
             with REQ_LOCK: ACTIVE_REQUESTS = max(0, ACTIVE_REQUESTS - 1)
             LAST_ACTIVITY = time.time()
 
     def _proxy_request(self, cfg, method, path, body, is_anthropic, override_port=None):
-        headers = {k: v for k, v in self.headers.items() if k.lower() not in ("host", "content-length")}
+        headers = {k: v for k, v in self.headers.items() if k.lower() not in _HOP_HEADERS}
         p_strata, p_llama = cfg["ports"]["strata"], cfg["ports"]["llamacpp"]
         target_port = override_port if override_port else (p_strata if (cfg["hardware"].get("strata_enabled", True) and self.is_up(p_strata)) else p_llama)
         do_log = (method == "POST" and cfg["logging"].get("enabled") and cfg["logging"].get("log_dir"))
         t0, collected = time.perf_counter(), bytearray()
+        tele_mark = strata_log_pos(cfg)  # attribution mark: only later log lines belong to this request
         def _send(port_num):
             r = urllib.request.Request(f"http://localhost:{port_num}{path}", data=body, headers=headers, method=method)
             return urllib.request.urlopen(r, timeout=600)
+        def _pass_error(he, data):
+            """Relay a backend HTTP error with its original status and body (no 502 masking)."""
+            self.send_response(he.code)
+            for k, v in he.headers.items():
+                if k.lower() not in ("transfer-encoding", "connection", "content-length"): self.send_header(k, v)
+            self.send_header("Content-Length", str(len(data)))
+            self.end_headers(); self.wfile.write(data)
+            if do_log: write_log(cfg, target_port, method, path, body, he.code, data, time.perf_counter() - t0, tele_mark)
         try:
             try: resp_ctx = _send(target_port)
             except urllib.error.HTTPError as he:
-                err_txt = he.read().decode("utf-8", errors="ignore")
+                err_body = he.read()
                 fb = cfg.get("automation", {}).get("fallback_profile", "")
-                if method == "POST" and fb and any(k in err_txt.lower() for k in ("context", "exceed", "too long", "max_tokens")):
+                fb_prof = resolve_profile(cfg, fb)[0] if fb else None
+                # Fallback only if it can help: not already running on the fallback profile.
+                if method == "POST" and fb_prof and get_active_profile_id(cfg) != fb_prof["id"] and any(k in err_body.decode("utf-8", errors="ignore").lower() for k in ("context", "exceed", "too long", "max_tokens")):
                     ok_fb, _, _ = self.ensure_requested_model(cfg, json.dumps({"model": fb}).encode(), reason="Context-Fallback")
-                    if not ok_fb: raise
-                    target_port = p_strata if (fb == "qwen4-strata" and self.is_up(p_strata)) else p_llama
-                    resp_ctx = _send(target_port)
-                else: raise
+                    if not ok_fb: return _pass_error(he, err_body)
+                    target_port = backend_port(cfg, fb_prof)
+                    try: resp_ctx = _send(target_port)
+                    except urllib.error.HTTPError as he2: return _pass_error(he2, he2.read())
+                else: return _pass_error(he, err_body)
             except urllib.error.URLError:
                 ok_rc, _, _ = self.ensure_requested_model(cfg, body, force_restart=True, reason="Auto-Recovery")
                 if not ok_rc: raise
+                # Recovery may have started a different profile/port: re-resolve.
+                active_prof = next((p for p in cfg.get("profiles", []) if p["id"] == get_active_profile_id(cfg)), None)
+                if active_prof: target_port = backend_port(cfg, active_prof)
                 resp_ctx = _send(target_port)
             with resp_ctx as resp:
                 if is_anthropic:
@@ -568,14 +754,36 @@ class RouterHandler(http.server.BaseHTTPRequestHandler):
                     while chunk := resp.read(4096):
                         self.wfile.write(chunk); self.wfile.flush()
                         if do_log: collected.extend(chunk)
-                if do_log: write_log(cfg, target_port, method, path, body, resp.status, collected, time.perf_counter() - t0)
+                if do_log: write_log(cfg, target_port, method, path, body, resp.status, collected, time.perf_counter() - t0, tele_mark)
         except Exception as e:
             self.send_response(502); self.end_headers(); err = str(e).encode(); self.wfile.write(err)
-            if do_log: write_log(cfg, target_port, method, path, body, 502, err, time.perf_counter() - t0)
+            if do_log: write_log(cfg, target_port, method, path, body, 502, err, time.perf_counter() - t0, tele_mark)
     def log_message(self, *args): pass
 
-class ThreadingHTTPServer(socketserver.ThreadingMixIn, http.server.HTTPServer): daemon_threads = True
+class ThreadingHTTPServer(socketserver.ThreadingMixIn, http.server.HTTPServer):
+    """Threaded server with a hard cap on concurrent requests (fast 503 when saturated)."""
+    daemon_threads = True
+    def __init__(self, *a, **kw):
+        super().__init__(*a, **kw)
+        self._req_sem = threading.BoundedSemaphore(max(1, int(MAX_INFLIGHT)))
+    def process_request(self, request, client_address):
+        if not self._req_sem.acquire(blocking=False):
+            try:
+                body = b'{"error":{"message":"router overloaded, retry later","type":"overloaded"}}'
+                request.sendall(b"HTTP/1.1 503 Service Unavailable\r\nContent-Type: application/json\r\nContent-Length: "
+                                + str(len(body)).encode() + b"\r\nConnection: close\r\n\r\n" + body)
+            except Exception: pass
+            finally:
+                try: request.close()
+                except Exception: pass
+            return
+        try: super().process_request(request, client_address)
+        except Exception: self._req_sem.release(); raise
+    def process_request_thread(self, request, client_address):
+        try: super().process_request_thread(request, client_address)
+        finally: self._req_sem.release()
 
 if __name__ == "__main__":
+    MAX_INFLIGHT = int(load_config().get("automation", {}).get("max_inflight_requests", 32))
     threading.Thread(target=idle_watchdog, daemon=True).start()
     ThreadingHTTPServer(("127.0.0.1", load_config()["ports"]["router"]), RouterHandler).serve_forever()

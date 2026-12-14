@@ -106,7 +106,7 @@ def _build_default_config():
             "gpu_helper": "/usr/local/bin/gpu-tray-helper",
         },
         "ports": {"router": 8085, "llamacpp": 8080, "strata": 8081, "embedding": 8082},
-        "services": {"llamacpp": "qwen4", "strata": "qwen4-strata", "router": "ai-router", "embedding": "ai-embedding"},
+        "services": {"llamacpp": "qwen4", "strata": "qwen4-strata", "strata_heretic": "heretic-strata", "router": "ai-router", "embedding": "ai-embedding"},
         "hardware": {
             "numa_mode": "auto",
             "numa_enabled": topo["is_multi_numa"],
@@ -147,6 +147,7 @@ def _build_default_config():
         "logging": {"enabled": False, "log_dir": os.path.join(_real_user_home(), "ai-logs"), "max_file_mb": 4},
         "profiles": [
             {"id": "qwen4-strata", "aliases": ["claude-3-7-sonnet", "claude-sonnet-4", "qwen-coder"], "label": "Qwen4 35B XL (Strata)", "badge": "35XL", "engine": "strata", "min_vram_mb": 18000, "max_context": 32768, "pattern": "", "desc": "Qwen4-35B-A3B UD-Q4_K_XL (Strata)", "flags": ""},
+            {"id": "heretic-v3", "aliases": ["heretic", "qwen4-heretic", "qwen4-uncensored"], "label": "Heretic v3 35B XL (Strata)", "badge": "HER3", "engine": "strata", "service": "heretic-strata", "min_vram_mb": 18000, "max_context": 262144, "pattern": "", "desc": "Qwen4-35B-A3B Heretic v3 Hybrid (Uncensored Q4+Q8 PLE)", "flags": ""},
             {"id": "qwen4", "aliases": ["qwen4-fast"], "label": "Qwen4 35B XS (llama.cpp)", "badge": "35XS", "engine": "llamacpp", "min_vram_mb": 16500, "max_context": 131072, "pattern": "*Qwen4-35B-A3B-UD-IQ4_XS*-00001-of-*.gguf", "desc": "Qwen4-35B-A3B UD-IQ4_XS (145 Tok/s)", "flags": "-c 131072 --spec-type draft-mtp --spec-draft-ngl 99 --spec-draft-n-max 2 --temp 1.0 --top-p 0.95 --top-k 20 --min-p 0.0"},
             {"id": "gemma4", "aliases": ["gpt-4o", "gpt-4o-mini"], "label": "Gemma 4 26B-A4B", "badge": "G26", "engine": "llamacpp", "min_vram_mb": 15000, "max_context": 131072, "pattern": "*gemma-4-26B*.gguf", "desc": "Gemma 4 26B-A4B (141 Tok/s Reasoning)", "flags": "-c 131072 --temp 0.7 --top-p 0.95"},
             {"id": "gemma4-31b", "aliases": ["gpt-4.1"], "label": "Gemma 4 31B Dense", "badge": "G31", "engine": "llamacpp", "min_vram_mb": 19500, "max_context": 65536, "pattern": "*gemma-4-31B*.gguf", "desc": "Gemma 4 31B Dense (UD-Q4_K_XL)", "flags": "-c 65536 --temp 0.7 --top-p 0.95"},
@@ -171,8 +172,19 @@ def _deep_merge(base, override):
     return out
 
 
+_CFG_CACHE = {}  # memo: {"val": ((mtime_ns, size), deep_copied_cfg)} — swap is atomic under the GIL
+
 def load_config():
-    """Load configuration from disk, applying non-destructive schema v1.4 migrations."""
+    """Load configuration from disk, applying non-destructive schema v1.4 migrations.
+    Memoized by (mtime_ns, size) of config.json; callers always receive a deep copy
+    so mutating the result can never corrupt the cache or other consumers."""
+    try:
+        st = os.stat(CONFIG_PATH)
+        hit = _CFG_CACHE.get("val")
+        if hit and hit[0] == (st.st_mtime_ns, st.st_size):
+            return copy.deepcopy(hit[1])
+    except OSError:
+        pass
     os.makedirs(CONFIG_DIR, exist_ok=True)
     cfg = _build_default_config()
     if os.path.exists(CONFIG_PATH):
@@ -202,6 +214,11 @@ def load_config():
             pass
     else:
         save_config(cfg)
+    try:
+        st = os.stat(CONFIG_PATH)
+        _CFG_CACHE["val"] = ((st.st_mtime_ns, st.st_size), copy.deepcopy(cfg))
+    except OSError:
+        pass
     return cfg
 
 

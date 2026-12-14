@@ -291,6 +291,7 @@ def main():
     mode = args[0] if args else ""
     profiles = {p["id"]: p for p in cfg.get("profiles", [])}
     svc_llama, svc_strata = cfg["services"]["llamacpp"], cfg["services"]["strata"]
+    svc_heretic = cfg["services"].get("strata_heretic", "heretic-strata")
     svc_emb = cfg["services"].get("embedding", "ai-embedding")
     svc_comfy = cfg["services"].get("comfyui", "ai-comfyui")
 
@@ -321,7 +322,7 @@ def main():
 
     if mode == "off":
         if save_slot_cache(cfg): print("[CACHE] Saved active KV-cache slot snapshot.")
-        subprocess.run(["sudo", "systemctl", "stop", svc_llama, svc_strata, svc_comfy, svc_emb], stderr=subprocess.DEVNULL)
+        subprocess.run(["sudo", "systemctl", "stop", svc_llama, svc_strata, svc_heretic, svc_comfy, svc_emb], stderr=subprocess.DEVNULL)
         apply_gpu_hook(cfg, "idle")
         print("[OK] All AI services stopped – full VRAM capacity freed!")
         subprocess.run(["nvidia-smi", "--query-gpu=name,memory.used,memory.total", "--format=csv"])
@@ -338,7 +339,7 @@ def main():
     prev_id = get_running_llamacpp_profile(cfg)
     prev_files = resolve_model_files(cfg, profiles[prev_id]) if (prev_id and prev_id in profiles and prev_id != prof["id"]) else []
     if save_slot_cache(cfg): print("[CACHE] Saved active KV-cache slot snapshot before switch.")
-    subprocess.run(["sudo", "systemctl", "stop", svc_llama, svc_strata, svc_comfy], stderr=subprocess.DEVNULL)
+    subprocess.run(["sudo", "systemctl", "stop", svc_llama, svc_strata, svc_heretic, svc_comfy], stderr=subprocess.DEVNULL)
     apply_gpu_hook(cfg, "active")
 
     if prof.get("engine") == "comfyui":
@@ -367,10 +368,11 @@ def main():
         print(f"[OK] Activated: {prof['desc']} (Port {port_c}, NUMA-Node {node}, GPU-Mode: {gprof or 'default'})")
     elif prof.get("engine") == "strata":
         if prev_files: evict_numa_cache(cfg, prev_files)
-        print(f"Starting {prof['desc']}...")
-        subprocess.run(["sudo", "systemctl", "start", svc_strata], check=True)
+        target_svc = prof.get("service", svc_strata)
+        print(f"Starting {prof['desc']} ({target_svc})...")
+        subprocess.run(["sudo", "systemctl", "start", target_svc], check=True)
         time.sleep(3)
-        subprocess.run(["systemctl", "is-active", svc_strata])
+        subprocess.run(["systemctl", "is-active", target_svc])
     else:
         files = resolve_model_files(cfg, prof)
         if not files: print(f"Model not found for pattern: {prof.get('pattern', '')}"); sys.exit(1)
