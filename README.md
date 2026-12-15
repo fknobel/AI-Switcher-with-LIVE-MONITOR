@@ -1,4 +1,15 @@
-# AI-Switcher with LIVE-MONITOR (`v1.20.8`)
+# AI-Switcher with LIVE-MONITOR (`v1.20.9`)
+
+## What's New in v1.20.9 (Router Second-Opinion Round 3: Stream-Safety, Busy Semantics, Output Retention)
+
+- **Router (N2):** the proxy now tracks `response_started` (set when stream headers go out and inside `_pass_error`): a backend failure mid-stream closes the connection (`close_connection=True` + `[PROXY-STREAM-ERR]` log) instead of appending a second status line to an already-begun HTTP response (protocol corruption).
+- **Router (N3):** image-generator lock timeout raises the dedicated `IdeogramBusyError` — all three image hooks answer **503 + `Retry-After: 30`** instead of 500; the `/v1/images/generations` hook also removes its temp PNG on failure (no orphans).
+- **Router (N1):** `cleanup_ideogram_outputs()` prunes router-generated images (`edit_*`, `ideogram_api_*.png`, older than 24 h) before each generation job — prefix-scoped, foreign ComfyUI outputs untouched. Bounds `/ideogram-out/` growth (round-2 side effect).
+- **Router (N5):** `forward()` re-resolves the route with the parsed request payload, keeping context-budget routing equivalent when `auto_switch_on_request` is disabled.
+- **Router (S5 follow-up):** `_comfy_out_dir` derives `<comfyui_dir>/ComfyUI/output` (`comfyui_dir` is the project root, not the ComfyUI dir) — fixes the round-2 path regression that would have broken image edit/url mode; docstring updated accordingly.
+- md5 chain: v1.20.8 `cfdbdb52` → v1.20.9 `f7f51b4f`. Tests: suite 28/28, ad-hoc 22/22, r2 8/8, r3 6/6.
+- Reviewer consensus (Gemini + ChatGPT round 3): N2/N3/N1/N5 accepted, N4 refuted (TELEM_SEEN already capped), config validation + drain/ambiguity-503 deferred to backlog.
+
 
 ## What's New in v1.20.8 (Router Second-Opinion Round 2: Routing Truth & Boundary Errors)
 - **Router (S4):** the proxy now routes by the profile resolved during `ensure_requested_model` (`route_port` override) instead of re-deriving the target from an `is_up` heuristic — fixes mis-routing to the wrong backend during the switch window; the heuristic remains only as fallback for unresolvable model names.

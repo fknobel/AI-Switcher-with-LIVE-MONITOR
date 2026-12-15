@@ -39,10 +39,25 @@ def secure_temp_path(prefix, suffix):
 
 GEN_QUEUE_TIMEOUT = 120  # max seconds a request may wait for the image generator
 
+class IdeogramBusyError(RuntimeError):
+    """Image generator lock timed out: transient resource busy -> 503 + Retry-After (not 500)."""
+
+def cleanup_ideogram_outputs(out_dir, max_age_sec=86400):
+    """Remove router-generated images older than max_age_sec. Prefix-scoped: foreign ComfyUI files untouched."""
+    now = time.time()
+    try:
+        for name in os.listdir(out_dir):
+            if not name.startswith(("edit_", "ideogram_api_")) or not name.endswith(".png"): continue
+            path = os.path.join(out_dir, name)
+            if os.path.islink(path) or not os.path.isfile(path): continue
+            if now - os.path.getmtime(path) > max_age_sec: os.remove(path)
+    except OSError: pass
+
 def run_ideogram(cmd):
     """Run ideogram-gen exclusively (single GPU); fail fast instead of queueing behind a stuck job."""
     global LAST_ACTIVITY
-    if not GEN_LOCK.acquire(timeout=GEN_QUEUE_TIMEOUT): raise RuntimeError("image generator busy, retry later")
+    cleanup_ideogram_outputs(_comfy_out_dir(load_config()))  # N1: bound output-dir growth before each job
+    if not GEN_LOCK.acquire(timeout=GEN_QUEUE_TIMEOUT): raise IdeogramBusyError("image generator busy, retry later")
     try: subprocess.run(cmd, check=True, timeout=660)
     finally: GEN_LOCK.release(); LAST_ACTIVITY = time.time()
 
@@ -55,11 +70,11 @@ def _ideogram_bin(cfg):
     return "ideogram-gen"
 
 def _comfy_out_dir(cfg):
-    """ComfyUI output dir: config key > comfyui_dir/output > legacy hardcode (migration-free)."""
+    """ComfyUI output dir: config key > project-root/ComfyUI/output > legacy fallback (migration-free)."""
     d = cfg.get("paths", {}).get("comfy_output_dir", "")
     if not d:
         base = cfg.get("paths", {}).get("comfyui_dir", "")
-        d = os.path.join(base, "output") if base else "/mnt/programme/Local_Ai/ideogram-comfy/ComfyUI/output"
+        d = os.path.join(base, "ComfyUI", "output") if base else "/mnt/programme/Local_Ai/ideogram-comfy/ComfyUI/output"
     return d
 
 def _read_body(handler):
@@ -429,13 +444,10 @@ class RouterHandler(http.server.BaseHTTPRequestHandler):
                 self.send_header("Content-Length", str(len(out)))
                 self.end_headers()
                 self.wfile.write(out)
+            except IdeogramBusyError as e:
+                _send_json_error(self, 503, e, (("Retry-After", "30"),))
             except Exception as e:
-                err = json.dumps({"error": {"message": str(e)}}).encode("utf-8")
-                self.send_response(500)
-                self.send_header("Content-Type", "application/json")
-                self.send_header("Content-Length", str(len(err)))
-                self.end_headers()
-                self.wfile.write(err)
+                _send_json_error(self, 500, e)
             finally:
                 for f in (src_png, out_png):
                     if os.path.exists(f): os.remove(f)
@@ -499,11 +511,11 @@ class RouterHandler(http.server.BaseHTTPRequestHandler):
                             self.send_header("Content-Length", str(len(out)))
                             self.end_headers()
                             self.wfile.write(out)
+                    except IdeogramBusyError as e:
+                        try: _send_json_error(self, 503, e, (("Retry-After", "30"),))
+                        except Exception: pass
                     except Exception as e:  # never fall through to the LLM path (model switch + image blocks to a text backend)
-                        err = json.dumps({"error": {"message": f"image edit failed: {e}", "type": "image_edit_error"}}).encode()
-                        try:
-                            self.send_response(500); self.send_header("Content-Type", "application/json"); self.send_header("Content-Length", str(len(err)))
-                            self.end_headers(); self.wfile.write(err)
+                        try: _send_json_error(self, 500, f"image edit failed: {e}")
                         except Exception: pass
                     finally:
                         for f in src_files:
@@ -555,13 +567,12 @@ class RouterHandler(http.server.BaseHTTPRequestHandler):
                 self.send_header("Content-Length", str(len(out)))
                 self.end_headers()
                 self.wfile.write(out)
+            except IdeogramBusyError as e:
+                if os.path.exists(tmp_png): os.remove(tmp_png)  # no orphan on failure
+                _send_json_error(self, 503, e, (("Retry-After", "30"),))
             except Exception as e:
-                err = json.dumps({"error": {"message": str(e)}}).encode("utf-8")
-                self.send_response(500)
-                self.send_header("Content-Type", "application/json")
-                self.send_header("Content-Length", str(len(err)))
-                self.end_headers()
-                self.wfile.write(err)
+                if os.path.exists(tmp_png): os.remove(tmp_png)
+                _send_json_error(self, 500, e)
             return
         self.forward("POST")
     def is_up(self, port):
@@ -748,7 +759,8 @@ class RouterHandler(http.server.BaseHTTPRequestHandler):
         route_port = None
         if method == "POST" and body:
             try:
-                rp, _ = resolve_profile(cfg, json.loads(body.decode("utf-8", errors="ignore")).get("model", ""))
+                parsed_body = json.loads(body.decode("utf-8", errors="ignore"))
+                rp, _ = resolve_profile(cfg, parsed_body.get("model", ""), parsed_body)  # N5: payload keeps budget routing equivalent (auto_switch-off edge)
                 if rp: route_port = backend_port(cfg, rp)
             except (ValueError, AttributeError): pass
         try: self._proxy_request(cfg, method, path, body, is_anthropic, override_port=route_port)
@@ -762,12 +774,15 @@ class RouterHandler(http.server.BaseHTTPRequestHandler):
         target_port = override_port if override_port else (p_strata if (cfg["hardware"].get("strata_enabled", True) and self.is_up(p_strata)) else p_llama)
         do_log = (method == "POST" and cfg["logging"].get("enabled") and cfg["logging"].get("log_dir"))
         t0, collected = time.perf_counter(), bytearray()
+        response_started = False  # N2: set once proxy response headers go out
         tele_mark = strata_log_pos(cfg)  # attribution mark: only later log lines belong to this request
         def _send(port_num):
             r = urllib.request.Request(f"http://localhost:{port_num}{path}", data=body, headers=headers, method=method)
             return urllib.request.urlopen(r, timeout=600)
         def _pass_error(he, data):
             """Relay a backend HTTP error with its original status and body (no 502 masking)."""
+            nonlocal response_started
+            response_started = True
             self.send_response(he.code)
             for k, v in he.headers.items():
                 if k.lower() not in ("transfer-encoding", "connection", "content-length"): self.send_header(k, v)
@@ -805,9 +820,11 @@ class RouterHandler(http.server.BaseHTTPRequestHandler):
                     oai = json.loads(raw.decode("utf-8", errors="ignore"))
                     txt = oai.get("choices", [{}])[0].get("message", {}).get("content", "")
                     out = json.dumps({"id": oai.get("id", "msg_local"), "type": "message", "role": "assistant", "content": [{"type": "text", "text": txt}], "model": oai.get("model", "local"), "stop_reason": "end_turn"}).encode()
+                    response_started = True
                     self.send_response(200); self.send_header("Content-Type", "application/json"); self.send_header("Content-Length", str(len(out)))
                     self.end_headers(); self.wfile.write(out)
                 else:
+                    response_started = True  # N2: mid-stream failures must not write a second response
                     self.send_response(resp.status)
                     for k, v in resp.getheaders():
                         if k.lower() not in ("transfer-encoding", "connection"): self.send_header(k, v)
@@ -818,8 +835,13 @@ class RouterHandler(http.server.BaseHTTPRequestHandler):
                 if do_log: write_log(cfg, target_port, method, path, body, resp.status, collected, time.perf_counter() - t0, tele_mark)
         except Exception as e:
             err = json.dumps({"error": {"message": str(e), "type": "bad_gateway"}}).encode("utf-8")
-            self.send_response(502); self.send_header("Content-Type", "application/json"); self.send_header("Content-Length", str(len(err)))
-            self.end_headers(); self.wfile.write(err)
+            if response_started:
+                # N2: stream already began — closing the connection is the only clean option
+                self.close_connection = True
+                print(f"[PROXY-STREAM-ERR] {e}", flush=True)
+            else:
+                self.send_response(502); self.send_header("Content-Type", "application/json"); self.send_header("Content-Length", str(len(err)))
+                self.end_headers(); self.wfile.write(err)
             if do_log: write_log(cfg, target_port, method, path, body, 502, err, time.perf_counter() - t0, tele_mark)
     def log_message(self, *args): pass
 
