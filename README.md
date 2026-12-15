@@ -1,4 +1,12 @@
-# AI-Switcher with LIVE-MONITOR (`v1.20.7`)
+# AI-Switcher with LIVE-MONITOR (`v1.20.8`)
+
+## What's New in v1.20.8 (Router Second-Opinion Round 2: Routing Truth & Boundary Errors)
+- **Router (S4):** the proxy now routes by the profile resolved during `ensure_requested_model` (`route_port` override) instead of re-deriving the target from an `is_up` heuristic — fixes mis-routing to the wrong backend during the switch window; the heuristic remains only as fallback for unresolvable model names.
+- **Router (S1):** defensive profile `label` access on the switch path (`target_prof.get("label") or target_prof["id"]`) — profiles without `label` (e.g. `ideogram46`) no longer raise KeyError → 500.
+- **Router (S3/S8/S2):** `Content-Length`/JSON parse guards (`_read_body`) in all POST hooks and `forward()` → malformed input yields a structured 400 instead of a dropped connection; recovery cooldown now answers 503 + `Retry-After` instead of a text 502; all 502/503 responses are structured JSON with Content-Type/Content-Length.
+- **Router (S9):** `LAST_ACTIVITY` resets only for real traffic — `/v1/status` and `/v1/models` polls no longer keep the idle watchdog from firing (live `idle_sec` now honest).
+- **Router (S5/S6/S7):** image pipeline config-derived: `_comfy_out_dir()` (config key → `comfyui_dir/output` → legacy) and `_ideogram_bin()` (config key → base_dir → /usr/local/bin → PATH); `response_format=url` now writes into the served output dir and returns an `/ideogram-out/` URL instead of leaking `file://` server paths and filling /tmp; router port taken from config.
+- Second-opinion round 2 (Gemini + ChatGPT; Claude pending): synthesis accepted 8 findings, rejected the signature-breaking variant (suite unpacks the 3-tuple). Host verification: suite 28/28 + 8/8 round-2 ad-hoc tests after deploy.
 
 ## What's New in v1.20.7 (Router Review Cycle: Hardening, Performance & ID-Correlated Telemetry)
 - **Sticky-Switch Race Fix:** Requests are counted BEFORE the model switch and stickiness follows the active profile under lock — concurrent `auto-code` requests can no longer thrash the backend (replaces the old count-after-return guard).

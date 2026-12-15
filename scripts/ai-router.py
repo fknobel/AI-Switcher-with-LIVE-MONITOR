@@ -46,6 +46,38 @@ def run_ideogram(cmd):
     try: subprocess.run(cmd, check=True, timeout=660)
     finally: GEN_LOCK.release(); LAST_ACTIVITY = time.time()
 
+def _ideogram_bin(cfg):
+    """Absolute path for ideogram-gen: config key > base_dir > /usr/local/bin > PATH fallback."""
+    for cand in (cfg.get("paths", {}).get("ideogram_gen", ""),
+                 os.path.join(cfg.get("paths", {}).get("base_dir", ""), "ideogram-gen"),
+                 "/usr/local/bin/ideogram-gen"):
+        if cand and os.path.isfile(cand) and os.access(cand, os.X_OK): return cand
+    return "ideogram-gen"
+
+def _comfy_out_dir(cfg):
+    """ComfyUI output dir: config key > comfyui_dir/output > legacy hardcode (migration-free)."""
+    d = cfg.get("paths", {}).get("comfy_output_dir", "")
+    if not d:
+        base = cfg.get("paths", {}).get("comfyui_dir", "")
+        d = os.path.join(base, "output") if base else "/mnt/programme/Local_Ai/ideogram-comfy/ComfyUI/output"
+    return d
+
+def _read_body(handler):
+    """Read request body; None signals invalid/missing Content-Length (caller answers 400)."""
+    try: n = int(handler.headers.get("Content-Length", 0))
+    except (TypeError, ValueError): return None
+    if n < 0: return None
+    return handler.rfile.read(n) if n else b""
+
+def _send_json_error(handler, code, msg, extra_headers=()):
+    """Structured JSON error with Content-Length (and optional Retry-After etc.)."""
+    payload = json.dumps({"error": {"message": str(msg)}}).encode("utf-8")
+    handler.send_response(code)
+    handler.send_header("Content-Type", "application/json")
+    for k, v in extra_headers: handler.send_header(k, v)
+    handler.send_header("Content-Length", str(len(payload)))
+    handler.end_headers(); handler.wfile.write(payload)
+
 def estimate_prompt_tokens(payload_obj):
     """Estimate input token count from OpenAI chat payload (~3.5 chars per token)."""
     try:
@@ -338,7 +370,7 @@ class RouterHandler(http.server.BaseHTTPRequestHandler):
         if self.path.startswith("/ideogram-out/"):
             import os
             fname = os.path.basename(self.path.split("?", 1)[0])
-            fpath = os.path.join("/mnt/programme/Local_Ai/ideogram-comfy/ComfyUI/output", fname)
+            fpath = os.path.join(_comfy_out_dir(load_config()), fname)
             # Only real image files from the output dir; refuse symlinks (no exotic file delivery).
             if fname.lower().endswith((".png", ".jpg", ".jpeg", ".webp", ".gif")) and os.path.isfile(fpath) and not os.path.islink(fpath):
                 data = open(fpath, "rb").read()
@@ -353,8 +385,9 @@ class RouterHandler(http.server.BaseHTTPRequestHandler):
         # --- IDEOGRAM /v1/images/edits & CHAT-EDIT HOOK ---
         if self.path.rstrip("/") == "/v1/images/edits":
             import base64, subprocess, time, tempfile, os, email
-            length = int(self.headers.get("Content-Length", 0))
-            raw_body = self.rfile.read(length) if length else b""
+            raw_body = _read_body(self)
+            if raw_body is None:
+                _send_json_error(self, 400, "invalid Content-Length"); return
             ct = self.headers.get("Content-Type", "")
             prompt, img_bytes, size = "", None, "1024x1024"
             if "multipart/form-data" in ct:
@@ -369,7 +402,9 @@ class RouterHandler(http.server.BaseHTTPRequestHandler):
                         if img_bytes is None:
                             img_bytes = part.get_payload(decode=True)
             else:
-                body = json.loads(raw_body.decode("utf-8")) if raw_body else {}
+                try: body = json.loads(raw_body.decode("utf-8")) if raw_body else {}
+                except (ValueError, UnicodeDecodeError):
+                    _send_json_error(self, 400, "invalid JSON body"); return
                 prompt = body.get("prompt", "")
                 size = body.get("size", "2048x2048")
                 b64_in = body.get("image", "")
@@ -382,7 +417,7 @@ class RouterHandler(http.server.BaseHTTPRequestHandler):
             src_png = secure_temp_path("ideogram_src_", ".png")
             out_png = os.path.join(tempfile.gettempdir(), f"ideogram_edit_{uuid.uuid4().hex}.png")
             try:
-                cmd = ["ideogram-gen", prompt, "-W", str(w), "-H", str(h), "-o", out_png, "--idle-timeout", "300"]
+                cmd = [_ideogram_bin(load_config()), prompt, "-W", str(w), "-H", str(h), "-o", out_png, "--idle-timeout", "300"]
                 if img_bytes:
                     open(src_png, "wb").write(img_bytes)
                     cmd.extend(["-r", src_png])
@@ -407,8 +442,9 @@ class RouterHandler(http.server.BaseHTTPRequestHandler):
             return
 
         if self.path.rstrip("/") == "/v1/chat/completions":
-            length = int(self.headers.get("Content-Length", 0))
-            raw_body = self.rfile.read(length) if length else b""
+            raw_body = _read_body(self)
+            if raw_body is None:
+                _send_json_error(self, 400, "invalid Content-Length"); return
             try:
                 rj = json.loads(raw_body.decode("utf-8"))
                 msgs = rj.get("messages", [])
@@ -431,9 +467,10 @@ class RouterHandler(http.server.BaseHTTPRequestHandler):
                         clean_prompt = clean_prompt[5:].strip()
                     src_files = []
                     out_name = f"edit_{uuid.uuid4().hex}.png"
-                    out_png = os.path.join("/mnt/programme/Local_Ai/ideogram-comfy/ComfyUI/output", out_name)
+                    cfg_ed = load_config()
+                    out_png = os.path.join(_comfy_out_dir(cfg_ed), out_name)
                     try:
-                        cmd = ["ideogram-gen", clean_prompt or "Edit image as requested", "-o", out_png, "--idle-timeout", "300"]
+                        cmd = [_ideogram_bin(cfg_ed), clean_prompt or "Edit image as requested", "-o", out_png, "--idle-timeout", "300"]
                         for u in img_urls[-2:]:
                             if u.startswith("data:image") and "," in u:
                                 sp = secure_temp_path("ideogram_ref_", ".png")
@@ -441,7 +478,7 @@ class RouterHandler(http.server.BaseHTTPRequestHandler):
                                 open(sp, "wb").write(base64.b64decode(u.split(",", 1)[1]))
                                 cmd.extend(["-r", sp])
                         run_ideogram(cmd)
-                        img_url = "http://127.0.0.1:" + f"8085/ideogram-out/{out_name}"
+                        img_url = f"http://127.0.0.1:{cfg_ed['ports'].get('router', 8085)}/ideogram-out/{out_name}"
                         md_reply = f"![Ideogram 4.6 Edit]({img_url})"
                         cid = f"chatcmpl-{int(time.time())}"
                         if rj.get("stream"):
@@ -487,8 +524,12 @@ class RouterHandler(http.server.BaseHTTPRequestHandler):
         # --- IDEOGRAM /v1/images/generations HOOK ---
         if self.path.rstrip("/") == "/v1/images/generations":
             import base64, subprocess, time, tempfile, os
-            length = int(self.headers.get("Content-Length", 0))
-            body = json.loads(self.rfile.read(length).decode("utf-8")) if length else {}
+            raw = _read_body(self)
+            if raw is None:
+                _send_json_error(self, 400, "invalid Content-Length"); return
+            try: body = json.loads(raw.decode("utf-8")) if raw else {}
+            except (ValueError, UnicodeDecodeError):
+                _send_json_error(self, 400, "invalid JSON body"); return
             prompt = body.get("prompt", "")
             size = body.get("size", "2048x2048")
             resp_fmt = body.get("response_format", "b64_json")
@@ -497,12 +538,15 @@ class RouterHandler(http.server.BaseHTTPRequestHandler):
                 w, h = max(256, (w // 16) * 16), max(256, (h // 16) * 16)
             except Exception:
                 w, h = 1024, 1024
-            tmp_png = os.path.join(tempfile.gettempdir(), f"ideogram_api_{uuid.uuid4().hex}.png")
+            cfg_gen = load_config()
+            out_name = f"ideogram_api_{uuid.uuid4().hex}.png"
+            # url mode: write into the served output dir (like chat-edit); b64 mode stays in /tmp
+            tmp_png = os.path.join(_comfy_out_dir(cfg_gen) if resp_fmt != "b64_json" else tempfile.gettempdir(), out_name)
             try:
-                run_ideogram(["ideogram-gen", prompt, "-W", str(w), "-H", str(h), "-o", tmp_png, "--idle-timeout", "300"])
+                run_ideogram([_ideogram_bin(cfg_gen), prompt, "-W", str(w), "-H", str(h), "-o", tmp_png, "--idle-timeout", "300"])
                 with open(tmp_png, "rb") as f:
                     raw = f.read()
-                item = {"b64_json": base64.b64encode(raw).decode("ascii")} if resp_fmt == "b64_json" else {"url": f"file://{tmp_png}"}
+                item = {"b64_json": base64.b64encode(raw).decode("ascii")} if resp_fmt == "b64_json" else {"url": f"http://127.0.0.1:{cfg_gen['ports'].get('router', 8085)}/ideogram-out/{out_name}"}
                 if resp_fmt == "b64_json":
                     os.remove(tmp_png)
                 out = json.dumps({"created": int(time.time()), "data": [item]}).encode("utf-8")
@@ -563,7 +607,8 @@ class RouterHandler(http.server.BaseHTTPRequestHandler):
                 payload_obj["model"] = target_prof["id"]
                 body = json.dumps(payload_obj).encode("utf-8")
             if not force_restart and get_active_profile_id(cfg) == target_prof["id"]: return True, "", body
-            label = f"{target_prof['label']} ({eff_reason})" if eff_reason else target_prof["label"]
+            prof_label = target_prof.get("label") or target_prof["id"]  # profiles may lack 'label' (e.g. ideogram46)
+            label = f"{prof_label} ({eff_reason})" if eff_reason else prof_label
             notify_desktop(cfg, "AI-Router Auto-Switch", f"Lade {label}...")
             sw_timeout = float(cfg.get("automation", {}).get("switch_timeout_sec", 90))
             try: res = subprocess.run([os.path.join(cfg["paths"]["base_dir"], "ai-switch"), target_prof["id"], "--no-ide-sync"], capture_output=True, text=True, timeout=sw_timeout + 120)
@@ -618,7 +663,6 @@ class RouterHandler(http.server.BaseHTTPRequestHandler):
 
     def forward(self, method):
         global LAST_ACTIVITY, ACTIVE_REQUESTS
-        LAST_ACTIVITY = time.time()
         cfg, path = load_config(), self.path
         if method == "GET" and path.rstrip("/") == "/v1/status":
             payload = json.dumps({"active_model": get_active_profile_id(cfg), "active_requests": ACTIVE_REQUESTS, "idle_sec": round(time.time() - LAST_ACTIVITY, 1), "embedding_active": self.is_up(int(cfg["ports"].get("embedding", 8082)))}).encode()
@@ -632,15 +676,19 @@ class RouterHandler(http.server.BaseHTTPRequestHandler):
             self.send_response(200); self.send_header("Content-Type", "application/json"); self.send_header("Content-Length", str(len(payload)))
             self.end_headers(); self.wfile.write(payload); return
 
-        length = int(self.headers.get("Content-Length", 0))
-        body = self.rfile.read(length) if length else None
+        # Real traffic only: /v1/status and /v1/models polls must not reset the idle watchdog clock
+        LAST_ACTIVITY = time.time()
+        body = _read_body(self)
+        if body is None:
+            _send_json_error(self, 400, "invalid Content-Length"); return
+        if not body: body = None
         if method == "POST" and path.rstrip("/") == "/v1/audio/transcriptions":
             self.handle_whisper_transcription(cfg, body); return
         if method == "POST" and path.rstrip("/") == "/v1/embeddings":
             ok_emb, err_emb = self.ensure_embedding_worker(cfg)
             if not ok_emb:
                 payload = json.dumps({"error": {"message": err_emb, "type": "embedding_worker_error"}}).encode("utf-8")
-                self.send_response(503); self.send_header("Content-Type", "application/json"); self.end_headers(); self.wfile.write(payload); return
+                self.send_response(503); self.send_header("Content-Type", "application/json"); self.send_header("Content-Length", str(len(payload))); self.end_headers(); self.wfile.write(payload); return
             self._proxy_request(cfg, method, path, body, False, override_port=int(cfg["ports"].get("embedding", 8082))); return
         is_anthropic = (method == "POST" and path.rstrip("/") == "/v1/messages")
         if is_anthropic and body:
@@ -690,11 +738,20 @@ class RouterHandler(http.server.BaseHTTPRequestHandler):
             if not ok:
                 with REQ_LOCK: ACTIVE_REQUESTS = max(0, ACTIVE_REQUESTS - 1)
                 payload = json.dumps({"error": {"message": err_msg, "type": "vram_or_switch_error"}}).encode("utf-8")
-                self.send_response(503); self.send_header("Content-Type", "application/json"); self.end_headers(); self.wfile.write(payload); return
+                self.send_response(503); self.send_header("Content-Type", "application/json"); self.send_header("Content-Length", str(len(payload))); self.end_headers(); self.wfile.write(payload); return
 
         if not counted:
             with REQ_LOCK: ACTIVE_REQUESTS += 1
-        try: self._proxy_request(cfg, method, path, body, is_anthropic)
+        # Single source of truth: route by the profile resolved during ensure (the model in
+        # `body` was already rewritten to a concrete id there); the is_up port heuristic in
+        # _proxy_request stays only as fallback for unresolvable model names.
+        route_port = None
+        if method == "POST" and body:
+            try:
+                rp, _ = resolve_profile(cfg, json.loads(body.decode("utf-8", errors="ignore")).get("model", ""))
+                if rp: route_port = backend_port(cfg, rp)
+            except (ValueError, AttributeError): pass
+        try: self._proxy_request(cfg, method, path, body, is_anthropic, override_port=route_port)
         finally:
             with REQ_LOCK: ACTIVE_REQUESTS = max(0, ACTIVE_REQUESTS - 1)
             LAST_ACTIVITY = time.time()
@@ -732,8 +789,12 @@ class RouterHandler(http.server.BaseHTTPRequestHandler):
                     except urllib.error.HTTPError as he2: return _pass_error(he2, he2.read())
                 else: return _pass_error(he, err_body)
             except urllib.error.URLError:
-                ok_rc, _, _ = self.ensure_requested_model(cfg, body, force_restart=True, reason="Auto-Recovery")
-                if not ok_rc: raise
+                ok_rc, err_rc, _ = self.ensure_requested_model(cfg, body, force_restart=True, reason="Auto-Recovery")
+                if not ok_rc:
+                    # Recovery refused (cooldown) or failed: honest 503 + Retry-After, not a text 502
+                    _send_json_error(self, 503, err_rc or "backend recovery failed",
+                                     (("Retry-After", str(int(cfg.get("automation", {}).get("recovery_cooldown_sec", 30)))),))
+                    return
                 # Recovery may have started a different profile/port: re-resolve.
                 active_prof = next((p for p in cfg.get("profiles", []) if p["id"] == get_active_profile_id(cfg)), None)
                 if active_prof: target_port = backend_port(cfg, active_prof)
@@ -756,7 +817,9 @@ class RouterHandler(http.server.BaseHTTPRequestHandler):
                         if do_log: collected.extend(chunk)
                 if do_log: write_log(cfg, target_port, method, path, body, resp.status, collected, time.perf_counter() - t0, tele_mark)
         except Exception as e:
-            self.send_response(502); self.end_headers(); err = str(e).encode(); self.wfile.write(err)
+            err = json.dumps({"error": {"message": str(e), "type": "bad_gateway"}}).encode("utf-8")
+            self.send_response(502); self.send_header("Content-Type", "application/json"); self.send_header("Content-Length", str(len(err)))
+            self.end_headers(); self.wfile.write(err)
             if do_log: write_log(cfg, target_port, method, path, body, 502, err, time.perf_counter() - t0, tele_mark)
     def log_message(self, *args): pass
 
