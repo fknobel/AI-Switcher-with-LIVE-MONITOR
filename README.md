@@ -1,4 +1,18 @@
-# AI-Switcher with LIVE-MONITOR (`v1.20.9`)
+# AI-Switcher with LIVE-MONITOR (`v1.20.10`)
+
+## What's New in v1.20.10 (Router Audit Round 4: Telemetry Merge, Timeouts & Request Guards)
+
+- **Router (telemetry):** prefill throughput (`pp_tok_s`/`pp_ms`) is now merged from the Strata log tail into both the usage-first and the telemetry-row paths — usage-first requests previously reported prefill as 0 even when the backend log had the value.
+- **Router (B1):** `RouterHandler.timeout = 300` — a stalled client can no longer hold an inflight slot (`MAX_INFLIGHT`) forever.
+- **Router (B2):** `ai-switch embed-on` runs with a 60 s timeout while holding `SWITCH_LOCK` — a hung embedding start no longer blocks every chat request.
+- **Router (B3):** active-profile detection guards a missing `desc` — a profile without `desc` no longer makes detection return `None` permanently (which triggered a switch on every request).
+- **Router (B4):** context-budget routing caps the requested output (`want_out ≤ max(2048, max_ctx // 4)`) — clients sending a huge `max_tokens` are no longer always routed to the long-context profile.
+- **Router (B5):** `_read_body` rejects negative and absurd `Content-Length` values (`MAX_BODY = 256 MiB`) with a structured 400 — never a blocking read.
+- **Router (C1):** a chat request targeting a ComfyUI image-engine profile answers **400 `unsupported_engine`** instead of switching engines and then waiting on the llama.cpp port until timeout.
+- **Router (C3):** the `Host` header must be loopback (DNS-rebinding defense) — anything else gets 403.
+- **Router (C4):** the deep-routing keyword `plan` matches word forms only (`plan/plans/planned/planning`) — substrings like "explain" or "plant" no longer force the deep profile.
+- md5 chain: v1.20.9 `f7f51b4f` → v1.20.10 `bfd152a4`. Tests: suite 28/28, ad-hoc 22/22, r2 8/8, r3 6/6, r4 15/15.
+
 
 ## What's New in v1.20.9 (Router Second-Opinion Round 3: Stream-Safety, Busy Semantics, Output Retention)
 

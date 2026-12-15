@@ -38,6 +38,7 @@ def secure_temp_path(prefix, suffix):
     return path
 
 GEN_QUEUE_TIMEOUT = 120  # max seconds a request may wait for the image generator
+MAX_BODY = 256 * 1024 * 1024  # sane upper bound for Content-Length (base64 images included)
 
 class IdeogramBusyError(RuntimeError):
     """Image generator lock timed out: transient resource busy -> 503 + Retry-After (not 500)."""
@@ -81,7 +82,7 @@ def _read_body(handler):
     """Read request body; None signals invalid/missing Content-Length (caller answers 400)."""
     try: n = int(handler.headers.get("Content-Length", 0))
     except (TypeError, ValueError): return None
-    if n < 0: return None
+    if n < 0 or n > MAX_BODY: return None  # B5: negative (Claude S3) and absurd sizes -> 400, never a blocking read
     return handler.rfile.read(n) if n else b""
 
 def _send_json_error(handler, code, msg, extra_headers=()):
@@ -128,7 +129,7 @@ def resolve_profile(cfg, model_name, payload_obj=None):
             if m.get("role") == "user":
                 last_txt = str(m.get("content", "")).lower()[:1000]
                 break
-        is_deep = any(k in last_txt for k in ("architect", "refactor", "debug", "analyze", "step by step", "plan"))
+        is_deep = any(k in last_txt for k in ("architect", "refactor", "debug", "analyze", "step by step")) or bool(re.search(r"\bplan(s|ned|ning)?\b", last_txt))
         chosen_id = auto.get("deep_profile" if is_deep else "fast_profile", "qwen4-strata").lower()
         target = by_id.get(chosen_id)
         reason = f"Smart-Route ({'deep' if is_deep else 'fast'})"
@@ -150,6 +151,7 @@ def resolve_profile(cfg, model_name, payload_obj=None):
         # (Replaces the old bare "est_tok > 0.90 * max_ctx" prompt-only check.)
         try: want_out = int(payload_obj.get("max_tokens") or payload_obj.get("max_completion_tokens") or 2048)
         except (TypeError, ValueError): want_out = 2048
+        want_out = min(want_out, max(2048, max_ctx // 4))  # B4: a huge max_tokens must not force every request onto the long-context profile
         if int((est_tok + want_out) * 1.1) > max_ctx:
             lc_id = auto.get("long_context_profile", "").lower()
             lc_prof = by_id.get(lc_id)
@@ -183,7 +185,7 @@ def get_active_profile_id(cfg):
             if eng_key == "strata": return "qwen4-strata"
             desc = subprocess.check_output(["systemctl", "show", "-p", "Description", "--value", svc], text=True, timeout=0.5).strip()
             for p in cfg.get("profiles", []):
-                if p.get("engine") == "llamacpp" and (p["desc"] in desc or p["id"] in desc.lower()): return p["id"]
+                if p.get("engine") == "llamacpp" and ((p.get("desc") and p["desc"] in desc) or p["id"] in desc.lower()): return p["id"]
         except Exception: pass
     return None
 
@@ -244,6 +246,24 @@ def strata_log_pos(cfg):
     try: return os.path.getsize(cfg["paths"]["strata_log"])
     except OSError: return 0
 
+def _strata_log_tele(cfg, since=0):
+    """Newest finished 'prompt/generated' row in the strata log tail (only source for pp speed)."""
+    slog = cfg["paths"]["strata_log"]
+    if not os.path.exists(slog): return None
+    try:
+        with open(slog, "rb") as f:
+            f.seek(0, os.SEEK_END); end = f.tell()
+            start = max(0, end - 16384)
+            if since > start: start = min(since, end)
+            f.seek(start)
+            for l in reversed(f.read().decode(errors="ignore").splitlines()):
+                if "generated in" in l and (m := RE_STRATA.search(l)):
+                    _, ru, rd, pm, pt, gt, gm, tt = m.groups()
+                    return {"tg_tok_s": float(tt), "pp_tok_s": float(pt), "in_cached": int(ru), "in_new": int(rd),
+                            "out_tok": int(gt), "tg_ms": float(gm), "pp_ms": float(pm)}
+    except Exception: pass
+    return None
+
 def extract_telemetry(cfg, target_port, resp_bytes, since=0, duration_s=0.0):
     """Parse token counts and tokens/sec speeds from Strata logs or llama.cpp SSE/JSON responses.
     Strata rows come from /v1/telemetry (ID-correlated) when reachable; the log-tail
@@ -257,28 +277,19 @@ def extract_telemetry(cfg, target_port, resp_bytes, since=0, duration_s=0.0):
             fresh = fetch_strata_telemetry(cfg)
             if fresh: row = fresh[-1]
         if u or row:
+            lg = _strata_log_tele(cfg, since) or {}  # pp speed exists only in the log line
             if row:
                 pt, pr = int(row.get("prompt_tokens") or 0), int(row.get("prompt_read") or 0)
                 el = float(row.get("elapsed_s") or 0.0)
-                return {"tg_tok_s": round(float(row.get("tok_s") or 0.0), 2), "pp_tok_s": 0.0,
+                return {"tg_tok_s": round(float(row.get("tok_s") or 0.0), 2), "pp_tok_s": lg.get("pp_tok_s", 0.0),
                         "in_cached": min(pr, pt), "in_new": max(0, pt - pr), "out_tok": int(row.get("generated") or 0),
-                        "tg_ms": round(el * 1000.0, 1), "pp_ms": 0.0}
+                        "tg_ms": round(el * 1000.0, 1), "pp_ms": lg.get("pp_ms", 0.0)}
             tg = round(u["out_tok"] / duration_s, 2) if (u["out_tok"] and duration_s > 0) else 0.0
-            return {"tg_tok_s": tg, "pp_tok_s": 0.0, "in_cached": u["in_cached"], "in_new": u["in_new"],
-                    "out_tok": u["out_tok"], "tg_ms": round(duration_s * 1000.0, 1), "pp_ms": 0.0}
-    slog = cfg["paths"]["strata_log"]
-    if target_port == cfg["ports"]["strata"] and os.path.exists(slog):
-        try:
-            with open(slog, "rb") as f:
-                f.seek(0, os.SEEK_END); end = f.tell()
-                start = max(0, end - 16384)
-                if since > start: start = min(since, end)
-                f.seek(start)
-                for l in reversed(f.read().decode(errors="ignore").splitlines()):
-                    if "generated in" in l and (m := RE_STRATA.search(l)):
-                        _, ru, rd, pm, pt, gt, gm, tt = m.groups()
-                        return {"tg_tok_s": float(tt), "pp_tok_s": float(pt), "in_cached": int(ru), "in_new": int(rd), "out_tok": int(gt), "tg_ms": float(gm), "pp_ms": float(pm)}
-        except Exception: pass
+            return {"tg_tok_s": tg, "pp_tok_s": lg.get("pp_tok_s", 0.0), "in_cached": u["in_cached"], "in_new": u["in_new"],
+                    "out_tok": u["out_tok"], "tg_ms": round(duration_s * 1000.0, 1), "pp_ms": lg.get("pp_ms", 0.0)}
+    if target_port == cfg["ports"]["strata"]:
+        lg = _strata_log_tele(cfg, since)
+        if lg: return lg
     elif resp_bytes:
         try:
             for line in reversed(resp_bytes.decode("utf-8", errors="ignore").splitlines()):
@@ -381,7 +392,15 @@ def idle_watchdog():
 
 class RouterHandler(http.server.BaseHTTPRequestHandler):
     """HTTP request handler providing unified model endpoints, auto-switching, and streaming proxy."""
+    timeout = 300  # B1: socket timeout — a stalled client must not hold an inflight slot (MAX_INFLIGHT) forever
+
+    def _host_ok(self):
+        """C3: reject Host headers that are not loopback (DNS-rebinding defense)."""
+        host = (self.headers.get("Host") or "").split(":")[0].lower()
+        return host in ("", "localhost", "127.0.0.1", "::1", "[::1]")
+
     def do_GET(self):
+        if not self._host_ok(): return _send_json_error(self, 403, "host not allowed")
         if self.path.startswith("/ideogram-out/"):
             import os
             fname = os.path.basename(self.path.split("?", 1)[0])
@@ -397,6 +416,7 @@ class RouterHandler(http.server.BaseHTTPRequestHandler):
                 return
         self.forward("GET")
     def do_POST(self):
+        if not self._host_ok(): return _send_json_error(self, 403, "host not allowed")
         # --- IDEOGRAM /v1/images/edits & CHAT-EDIT HOOK ---
         if self.path.rstrip("/") == "/v1/images/edits":
             import base64, subprocess, time, tempfile, os, email
@@ -589,6 +609,10 @@ class RouterHandler(http.server.BaseHTTPRequestHandler):
         if not target_prof and force_restart:
             target_prof, _ = resolve_profile(cfg, get_active_profile_id(cfg))
         if not target_prof: return True, "", body
+        if target_prof.get("engine") == "comfyui":
+            # C1: image-engine profiles cannot serve chat; reject clearly instead of
+            # switching ComfyUI and then waiting on the llama.cpp port until timeout.
+            return False, f"UNSUPPORTED-ENGINE: '{target_prof['id']}' is an image-engine profile — use /v1/images or switch back", body
         eff_reason = reason or auto_reason
         with SWITCH_LOCK:
             # Recovery cooldown: a crash-looping backend must not be force-restarted
@@ -644,7 +668,10 @@ class RouterHandler(http.server.BaseHTTPRequestHandler):
         if not emb.get("auto_start", True): return False, "Embedding worker offline and auto_start disabled"
         with SWITCH_LOCK:
             if self.is_up(port): return True, ""
-            res = subprocess.run([os.path.join(cfg["paths"]["base_dir"], "ai-switch"), "embed-on", "--no-ide-sync"], capture_output=True, text=True)
+            try:
+                res = subprocess.run([os.path.join(cfg["paths"]["base_dir"], "ai-switch"), "embed-on", "--no-ide-sync"], capture_output=True, text=True, timeout=60)
+            except subprocess.TimeoutExpired:
+                return False, "ai-switch embed-on timed out (60 s)"  # B2: must not hold SWITCH_LOCK forever
             if res.returncode != 0: return False, (res.stdout + res.stderr).strip() or "Failed to start embedding worker"
             deadline = time.time() + 15.0
             while time.time() < deadline:
@@ -748,8 +775,11 @@ class RouterHandler(http.server.BaseHTTPRequestHandler):
                 raise
             if not ok:
                 with REQ_LOCK: ACTIVE_REQUESTS = max(0, ACTIVE_REQUESTS - 1)
-                payload = json.dumps({"error": {"message": err_msg, "type": "vram_or_switch_error"}}).encode("utf-8")
-                self.send_response(503); self.send_header("Content-Type", "application/json"); self.send_header("Content-Length", str(len(payload))); self.end_headers(); self.wfile.write(payload); return
+                unsupported = str(err_msg).startswith("UNSUPPORTED-ENGINE:")  # C1: client error -> 400, not 503
+                payload = json.dumps({"error": {"message": str(err_msg).split(": ", 1)[-1] if unsupported else err_msg,
+                                                "type": "unsupported_engine" if unsupported else "vram_or_switch_error"}}).encode("utf-8")
+                code = 400 if unsupported else 503
+                self.send_response(code); self.send_header("Content-Type", "application/json"); self.send_header("Content-Length", str(len(payload))); self.end_headers(); self.wfile.write(payload); return
 
         if not counted:
             with REQ_LOCK: ACTIVE_REQUESTS += 1
