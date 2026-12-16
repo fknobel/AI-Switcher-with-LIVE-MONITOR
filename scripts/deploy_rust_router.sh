@@ -1,0 +1,104 @@
+#!/usr/bin/env bash
+# Deploy the Rust router (ai-router-rs) behind ai-router.service — backup,
+# smoke-test and automatic rollback included (P2, see docs §12/§13).
+#
+# Usage (on the Z840 host):
+#   scripts/deploy_rust_router.sh build     # cargo build --release + install binary
+#   scripts/deploy_rust_router.sh deploy    # swap ExecStart, restart, verify (auto-rollback on failure)
+#   scripts/deploy_rust_router.sh verify    # port + endpoint checks only
+#   scripts/deploy_rust_router.sh rollback  # restore latest backup, restart, verify
+#   scripts/deploy_rust_router.sh status    # current unit + service state
+set -euo pipefail
+
+ACTION="${1:-status}"
+SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
+REPO="$(dirname "$SCRIPT_DIR")"
+UNIT="/etc/systemd/system/ai-router.service"
+BIN="/usr/local/bin/ai-router-rs"
+CRATE="$REPO/ai-router-rs"
+STAMP="$(date +%Y%m%d_%H%M%S)"
+BACKUP="/etc/systemd/system/ai-router.service.bak-$STAMP"
+export PATH="$HOME/.cargo/bin:$PATH"
+
+log() { echo "[$(date +%H:%M:%S)] $*"; }
+
+wait_port() { # wait_port <port> <seconds>
+    local p="$1" t="${2:-15}" i=0
+    while [ "$i" -lt "$((t * 2))" ]; do
+        if (exec 3<>"/dev/tcp/127.0.0.1/$p") 2>/dev/null; then exec 3>&-; return 0; fi
+        sleep 0.5; i=$((i + 1))
+    done
+    return 1
+}
+
+smoke() { # endpoint checks — NO chat POST (must not trigger production model switches)
+    wait_port 8085 15 || { log "FAIL: port 8085 not listening"; return 1; }
+    local m s
+    m="$(curl -fsS --max-time 5 http://127.0.0.1:8085/v1/models 2>/dev/null)" || { log "FAIL: /v1/models"; return 1; }
+    case "$m" in *'"object"'*) ;; *) log "FAIL: /v1/models body"; return 1 ;; esac
+    s="$(curl -fsS --max-time 5 -o /dev/null -w '%{http_code}' http://127.0.0.1:8085/v1/status 2>/dev/null)" || true
+    [ "$s" = "200" ] || { log "FAIL: /v1/status ($s)"; return 1; }
+    log "smoke OK: 8085 up, /v1/models + /v1/status responding"
+    return 0
+}
+
+rollback() {
+    local latest
+    latest="$(ls -1t /etc/systemd/system/ai-router.service.bak-* 2>/dev/null | head -1 || true)"
+    [ -n "$latest" ] || { log "rollback: no backup found"; return 1; }
+    log "rollback: restoring $latest"
+    sudo cp -a "$latest" "$UNIT"
+    sudo systemctl daemon-reload
+    sudo systemctl restart ai-router.service
+    sleep 1
+    if systemctl is-active --quiet ai-router.service && smoke; then
+        log "rollback OK (python router active)"
+    else
+        log "rollback FAILED — inspect: journalctl -u ai-router -n 30"
+        return 1
+    fi
+}
+
+case "$ACTION" in
+build)
+    log "building $CRATE"
+    cargo build --release --manifest-path "$CRATE/Cargo.toml"
+    sudo install -m 755 "$CRATE/target/release/ai-router-rs" "$BIN"
+    log "installed $BIN ($(stat -c%s "$BIN") bytes, sha256 $(sha256sum "$BIN" | cut -c1-16)…)"
+    ;;
+deploy)
+    [ -x "$BIN" ] || { log "binary missing — run: $0 build"; exit 1; }
+    log "backing up unit -> $BACKUP"
+    sudo cp -a "$UNIT" "$BACKUP"
+    if sudo sed -i "s|^ExecStart=.*|ExecStart=$BIN|" "$UNIT" &&
+       sudo systemctl daemon-reload && sudo systemctl restart ai-router.service; then
+        if smoke; then
+            log "deploy OK — ExecStart now $BIN"
+        else
+            log "smoke failed — rolling back"
+            rollback
+            exit 1
+        fi
+    else
+        log "restart failed — rolling back"
+        rollback
+        exit 1
+    fi
+    ;;
+verify)
+    smoke
+    ;;
+rollback)
+    rollback
+    ;;
+status)
+    systemctl is-active ai-router.service || true
+    systemctl show ai-router.service -p ExecStart --value || true
+    wait_port 8085 2 && log "port 8085 up" || log "port 8085 DOWN"
+    ls -1t /etc/systemd/system/ai-router.service.bak-* 2>/dev/null | head -3 || true
+    ;;
+*)
+    echo "usage: $0 {build|deploy|verify|rollback|status}" >&2
+    exit 2
+    ;;
+esac
