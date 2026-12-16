@@ -79,7 +79,8 @@ def _comfy_out_dir(cfg):
     return d
 
 def _read_body(handler):
-    """Read request body; None signals invalid/missing Content-Length (caller answers 400)."""
+    """Read request body; None signals invalid/missing Content-Length or unsupported chunked encoding (caller answers 400)."""
+    if "chunked" in (handler.headers.get("Transfer-Encoding") or "").lower(): return None  # T9: chunked bodies unsupported -> 400, never a silent empty body
     try: n = int(handler.headers.get("Content-Length", 0))
     except (TypeError, ValueError): return None
     if n < 0 or n > MAX_BODY: return None  # B5: negative (Claude S3) and absurd sizes -> 400, never a blocking read
@@ -87,6 +88,7 @@ def _read_body(handler):
 
 def _send_json_error(handler, code, msg, extra_headers=()):
     """Structured JSON error with Content-Length (and optional Retry-After etc.)."""
+    if getattr(handler, "_started", False): return  # T1: a response is already in flight — never write a second one onto the same connection
     payload = json.dumps({"error": {"message": str(msg)}}).encode("utf-8")
     handler.send_response(code)
     handler.send_header("Content-Type", "application/json")
@@ -392,6 +394,9 @@ def idle_watchdog():
 
 class RouterHandler(http.server.BaseHTTPRequestHandler):
     """HTTP request handler providing unified model endpoints, auto-switching, and streaming proxy."""
+    def send_response(self, code, message=None):
+        self._started = True  # T1: the status line is out — _send_json_error must not start a second response
+        super().send_response(code, message)
     timeout = 300  # B1: socket timeout — a stalled client must not hold an inflight slot (MAX_INFLIGHT) forever
 
     def _host_ok(self):
@@ -683,18 +688,26 @@ class RouterHandler(http.server.BaseHTTPRequestHandler):
         """Transcribe uploaded audio bytes via local whisper.cpp binary on background CPU node."""
         wh = cfg.get("whisper", {})
         if not wh.get("enabled", False):
-            self.send_response(503); self.end_headers(); self.wfile.write(b'{"error":"Whisper disabled in config.json"}'); return
+            return _send_json_error(self, 503, "Whisper disabled in config.json")  # T2a: structured JSON + Content-Length
         wbin, wmod = wh.get("bin_path", ""), wh.get("model_path", "")
         if not (os.path.exists(wbin) and os.path.exists(wmod)):
-            self.send_response(503); self.end_headers(); self.wfile.write(b'{"error":"Whisper binary or model not found"}'); return
-        import tempfile
+            return _send_json_error(self, 503, "Whisper binary or model not found")
+        import tempfile, email
+        ct = self.headers.get("Content-Type", "")
+        if "multipart/form-data" in ct and body:  # T2c/F2: OpenAI clients upload multipart — transcribe the 'file' part, not the raw form
+            msg = email.message_from_bytes(b"Content-Type: " + ct.encode() + b"\r\n\r\n" + body)
+            body = next((q.get_payload(decode=True) for q in msg.walk() if 'name="file"' in q.get("Content-Disposition", "")), body)
         with tempfile.NamedTemporaryFile(suffix=".wav", delete=True) as tf:
             tf.write(body or b""); tf.flush()
             cmd = [wbin, "-m", wmod, "-f", tf.name, "-t", str(int(wh.get("threads", 4))), "-nt"]
             if cfg.get("hardware", {}).get("numa_enabled") and os.path.exists("/usr/bin/numactl"):
                 bg = int(cfg["hardware"].get("bg_numa_node", 0))
                 cmd = ["/usr/bin/numactl", f"--cpunodebind={bg}", f"--membind={bg}"] + cmd
-            res = subprocess.run(cmd, capture_output=True, text=True, timeout=120)
+            try: res = subprocess.run(cmd, capture_output=True, text=True, timeout=120)
+            except subprocess.TimeoutExpired: return _send_json_error(self, 504, "whisper transcription timed out (120 s)")  # T2b: no dropped connection
+            except OSError as e: return _send_json_error(self, 502, f"whisper execution failed: {e}")
+            if res.returncode != 0:  # T2c: a failed whisper run must not look like a successful empty transcript
+                return _send_json_error(self, 502, f"whisper failed (rc={res.returncode}): {res.stderr.strip()[-300:]}")
             out = json.dumps({"text": res.stdout.strip()}).encode("utf-8")
             self.send_response(200); self.send_header("Content-Type", "application/json"); self.send_header("Content-Length", str(len(out)))
             self.end_headers(); self.wfile.write(out)

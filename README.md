@@ -1,4 +1,13 @@
-# AI-Switcher with LIVE-MONITOR (`v1.20.10`)
+# AI-Switcher with LIVE-MONITOR (`v1.20.11`)
+
+## What's New in v1.20.11 (Router P1 Bundle: Sent-Guard, Whisper Errors & Multipart, Chunked Rejection)
+
+- **Router (T1):** central sent-response guard — `send_response` marks the connection (`_started`) and `_send_json_error` refuses to write a second response once headers went out. All three ideogram hooks are covered by this single mechanism (no more protocol corruption on mid-response failures).
+- **Router (T2):** whisper transcription gets a clean API contract: disabled/missing-binary now answer structured 503 JSON (Content-Type + Content-Length), process timeout answers 504, spawn errors and non-zero exit codes answer 502 with the stderr tail — a failed whisper run can no longer look like a successful empty transcript (HTTP 200).
+- **Router (T2/F2):** multipart `form-data` uploads (what OpenAI clients send) now extract the `file` part before transcription — previously the raw form bytes were fed to whisper.cpp as audio.
+- **Router (T9):** `_read_body` rejects `Transfer-Encoding: chunked` requests with a structured 400 instead of silently forwarding an empty body to the backend.
+- md5 chain: v1.20.10 `bfd152a4` → v1.20.11 `33ee74ef`. Tests: suite 28/28, ad-hoc 22/22, r2 8/8, r3 6/6, r4 15/15, r5 18/18.
+
 
 ## What's New in v1.20.10 (Router Audit Round 4: Telemetry Merge, Timeouts & Request Guards)
 
