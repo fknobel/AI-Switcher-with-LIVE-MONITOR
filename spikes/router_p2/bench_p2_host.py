@@ -23,7 +23,12 @@ if not os.path.isdir(REPO):
     # fallback: repo root = parent of spikes/
     REPO = os.path.dirname(os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 PY_ROUTER = os.path.join(REPO, "scripts", "ai-router.py")
-RS_BIN = os.path.join(REPO, "ai-router-rs", "target", "release", "ai-router-rs")
+RS_BIN_CANDIDATES = [
+    os.path.join(REPO, "ai-router-rs", "target", "release", "ai-router-rs"),
+    os.path.expanduser("~/.cache/ai-router-rs-build/target/release/ai-router-rs"),
+    "/usr/local/bin/ai-router-rs",
+]
+RS_BIN = next((p for p in RS_BIN_CANDIDATES if os.path.exists(p)), RS_BIN_CANDIDATES[0])
 P_LLAMA, P_STRATA, P_PY, P_RS = 8080, 8081, 18185, 18186
 ROUNDS, CONCURRENCY = 5, (8, 32)
 MAX_TOKENS = 32

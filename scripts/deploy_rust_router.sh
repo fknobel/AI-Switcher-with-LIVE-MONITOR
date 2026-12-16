@@ -61,9 +61,17 @@ rollback() {
 
 case "$ACTION" in
 build)
-    log "building $CRATE"
-    cargo build --release --manifest-path "$CRATE/Cargo.toml"
-    sudo install -m 755 "$CRATE/target/release/ai-router-rs" "$BIN"
+    # Build in a user-writable cache dir: the repo mount may deny cargo writes
+    # (e.g. Cargo.lock/target on /mnt). Cargo.lock is committed for reproducibility.
+    BUILD_DIR="$HOME/.cache/ai-router-rs-build"
+    log "building into $BUILD_DIR (source: $CRATE)"
+    rm -rf "$BUILD_DIR/src" "$BUILD_DIR/Cargo.toml" "$BUILD_DIR/Cargo.lock"
+    mkdir -p "$BUILD_DIR"
+    cp "$CRATE/Cargo.toml" "$BUILD_DIR/"
+    [ -f "$CRATE/Cargo.lock" ] && cp "$CRATE/Cargo.lock" "$BUILD_DIR/"
+    cp -a "$CRATE/src" "$BUILD_DIR/"
+    cargo build --release --manifest-path "$BUILD_DIR/Cargo.toml"
+    sudo install -m 755 "$BUILD_DIR/target/release/ai-router-rs" "$BIN"
     log "installed $BIN ($(stat -c%s "$BIN") bytes, sha256 $(sha256sum "$BIN" | cut -c1-16)…)"
     ;;
 deploy)
