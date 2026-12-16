@@ -1,4 +1,12 @@
-# AI-Switcher with LIVE-MONITOR (`v1.20.11`)
+# AI-Switcher with LIVE-MONITOR (`v2.0.0`)
+
+## What's New in v2.0.0 (Rust Router Production Cutover)
+
+- **Rust router (`ai-router-rs/`):** the hot path of `ai-router.py` is ported to Rust (axum/hyper/tokio, reqwest+rustls) and serves port 8085 via `ai-router.service` — guard middleware (host check 403, MAX_BODY 256 MB, chunked reject 400, inflight cap 503), `resolve_profile` incl. context-overflow routing and aliases, Anthropic `/v1/messages` translation, ID-correlated telemetry (usage → `/v1/telemetry` rows → log tail), JSONL logging with rotation and incremental index.
+- **Parity (P1):** 27/27 checks against the Python reference router (`spikes/router_p1/`) — status codes, forwarded body bytes, SSE relay, telemetry extraction, log entries and index aggregates; JSON key order matches Python's `json.dumps` (serde_json `preserve_order`).
+- **Benchmarks (P0/P2):** mock proxy: −59 % overhead p50 at conc 32, RSS 7.9 MB (P0, §11). Live Strata backend (P2, §13): overhead neutral at saturation (backend queueing dominates), TTFB −12 %/−3.7 %, peak RSS 14.2 vs 33.0 MB, and no connection resets under burst (Python's `ThreadingHTTPServer` default listen backlog 5 resets them; hyper does not).
+- **Deploy/rollback:** `scripts/deploy_rust_router.sh {build|deploy|verify|rollback|status}` — unit backup, smoke tests (`/v1/models` + `/v1/status`, no chat POST), automatic rollback on failure, ExecStart verification; both paths verified on the Z840 host.
+- **Docs:** `docs/RUST_PORT_FEASIBILITY.md` — §11 P0 results, §12 P1 results, §13 P2 real-backend results.
 
 ## What's New in v1.20.11 (Router P1 Bundle: Sent-Guard, Whisper Errors & Multipart, Chunked Rejection)
 
