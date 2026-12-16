@@ -43,16 +43,26 @@ smoke() { # endpoint checks — NO chat POST (must not trigger production model 
 }
 
 rollback() {
-    local latest
-    latest="$(ls -1t /etc/systemd/system/ai-router.service.bak-* 2>/dev/null | head -1 || true)"
-    [ -n "$latest" ] || { log "rollback: no backup found"; return 1; }
+    # Pick the NEWEST backup that still points at the python router — a later
+    # deploy may have backed up an already-rust unit (polluted backup chain).
+    local latest b
+    for b in $(ls -1t /etc/systemd/system/ai-router.service.bak-* 2>/dev/null); do
+        if grep -q "^ExecStart=/usr/bin/python3" "$b"; then latest="$b"; break; fi
+    done
+    [ -n "$latest" ] || { log "rollback: no python backup found"; return 1; }
     log "rollback: restoring $latest"
     sudo cp -a "$latest" "$UNIT"
     sudo systemctl daemon-reload
     sudo systemctl restart ai-router.service
     sleep 1
+    local es
+    es="$(systemctl show ai-router.service -p ExecStart --value)"
+    case "$es" in
+        *python3*) ;;
+        *) log "rollback FAILED: ExecStart is '$es' (expected python3)"; return 1 ;;
+    esac
     if systemctl is-active --quiet ai-router.service && smoke; then
-        log "rollback OK (python router active)"
+        log "rollback OK (python router active, ExecStart verified)"
     else
         log "rollback FAILED — inspect: journalctl -u ai-router -n 30"
         return 1
@@ -88,10 +98,19 @@ for line in sys.stdin:
     ;;
 deploy)
     [ -x "$BIN" ] || { log "binary missing — run: $0 build"; exit 1; }
-    log "backing up unit -> $BACKUP"
-    sudo cp -a "$UNIT" "$BACKUP"
+    if grep -q "^ExecStart=$BIN$" "$UNIT" 2>/dev/null; then
+        log "unit already points at $BIN — keeping existing backups (not creating a rust-only backup)"
+    else
+        log "backing up unit -> $BACKUP"
+        sudo cp -a "$UNIT" "$BACKUP"
+    fi
     if sudo sed -i "s|^ExecStart=.*|ExecStart=$BIN|" "$UNIT" &&
        sudo systemctl daemon-reload && sudo systemctl restart ai-router.service; then
+        es="$(systemctl show ai-router.service -p ExecStart --value)"
+        case "$es" in
+            *ai-router-rs*) ;;
+            *) log "deploy FAILED: ExecStart is '$es' (expected $BIN) — rolling back"; rollback; exit 1 ;;
+        esac
         if smoke; then
             log "deploy OK — ExecStart now $BIN"
         else
