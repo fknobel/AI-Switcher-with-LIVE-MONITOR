@@ -64,14 +64,26 @@ build)
     # Build in a user-writable cache dir: the repo mount may deny cargo writes
     # (e.g. Cargo.lock/target on /mnt). Cargo.lock is committed for reproducibility.
     BUILD_DIR="$HOME/.cache/ai-router-rs-build"
+    unset CARGO_TARGET_DIR  # a global redirect would move the artifact elsewhere
     log "building into $BUILD_DIR (source: $CRATE)"
     rm -rf "$BUILD_DIR/src" "$BUILD_DIR/Cargo.toml" "$BUILD_DIR/Cargo.lock"
     mkdir -p "$BUILD_DIR"
     cp "$CRATE/Cargo.toml" "$BUILD_DIR/"
     [ -f "$CRATE/Cargo.lock" ] && cp "$CRATE/Cargo.lock" "$BUILD_DIR/"
     cp -a "$CRATE/src" "$BUILD_DIR/"
-    cargo build --release --manifest-path "$BUILD_DIR/Cargo.toml"
-    sudo install -m 755 "$BUILD_DIR/target/release/ai-router-rs" "$BIN"
+    # Resolve the real artifact path from cargo's JSON output (robust against
+    # target-dir redirects); fall back to the canonical location.
+    OUT="$(cargo build --release --manifest-path "$BUILD_DIR/Cargo.toml" --message-format=json 2>/dev/null \
+        | python3 -c 'import sys, json
+for line in sys.stdin:
+    try: m = json.loads(line)
+    except Exception: continue
+    if m.get("reason") == "compiler-artifact" and m.get("target", {}).get("name") == "ai-router-rs" and m.get("executable"):
+        print(m["executable"])' | tail -1)"
+    [ -n "$OUT" ] || OUT="$BUILD_DIR/target/release/ai-router-rs"
+    [ -x "$OUT" ] || { log "FAIL: binary not found (expected $OUT)"; exit 1; }
+    log "artifact: $OUT"
+    sudo install -m 755 "$OUT" "$BIN"
     log "installed $BIN ($(stat -c%s "$BIN") bytes, sha256 $(sha256sum "$BIN" | cut -c1-16)…)"
     ;;
 deploy)
