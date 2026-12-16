@@ -88,23 +88,32 @@ def pick_model(cfg, engine):
     return cands[0]["id"]
 
 
-def one_request(port, model):
+def one_request(port, model, attempts=3):
     body = json.dumps({"model": model, "messages": [{"role": "user", "content": PROMPT}],
                        "stream": True, "max_tokens": MAX_TOKENS, "temperature": 0}).encode()
-    t0 = time.perf_counter()
-    conn = http.client.HTTPConnection("127.0.0.1", port, timeout=120)
-    try:
-        conn.request("POST", "/v1/chat/completions", body=body,
-                     headers={"Content-Type": "application/json"})
-        resp = conn.getresponse()
-        first = resp.read(1)
-        ttft = time.perf_counter() - t0
-        while resp.read(4096):
-            pass
-        total = time.perf_counter() - t0
-        return ttft, total, resp.status
-    finally:
-        conn.close()
+    for i in range(attempts):
+        t0 = time.perf_counter()
+        conn = http.client.HTTPConnection("127.0.0.1", port, timeout=120)
+        try:
+            conn.request("POST", "/v1/chat/completions", body=body,
+                         headers={"Content-Type": "application/json"})
+            resp = conn.getresponse()
+            first = resp.read(1)
+            ttft = time.perf_counter() - t0
+            while resp.read(4096):
+                pass
+            total = time.perf_counter() - t0
+            return ttft, total, resp.status
+        except (OSError, http.client.HTTPException):
+            # Connection resets under burst: Python router listens with the
+            # default backlog (5), hyper has none — retries keep the run alive,
+            # final failures are counted as bad per target.
+            if i == attempts - 1:
+                return None, None, -1
+            time.sleep(0.05 * (i + 1))
+        finally:
+            conn.close()
+    return None, None, -1
 
 
 def bench_round(port, model, conc):
@@ -115,12 +124,11 @@ def bench_round(port, model, conc):
         return one_request(port, model)
 
     with ThreadPoolExecutor(max_workers=conc) as ex:
-        out = list(ex.map(lambda _: worker(), range(conc)))
-    ttfts = sorted(o[0] for o in out)
-    totals = sorted(o[1] for o in out)
-    bad = [o for o in out if o[2] != 200]
-    med = lambda xs: statistics.median(xs)
-    return {"ttft_p50": med(ttfts), "total_p50": med(totals), "bad": len(bad)}
+        raw = list(ex.map(lambda _: worker(), range(conc)))
+    ok = [o for o in raw if o[0] is not None]
+    bad = (conc - len(ok)) + sum(1 for o in ok if o[2] != 200)
+    med = lambda xs: statistics.median(xs) if xs else float("nan")
+    return {"ttft_p50": med([o[0] for o in ok]), "total_p50": med([o[1] for o in ok]), "bad": bad}
 
 
 def hwm_mb(pid):
