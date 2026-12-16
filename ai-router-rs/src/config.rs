@@ -39,11 +39,13 @@ pub struct Automation {
     #[serde(default = "d_deep")] pub deep_profile: String,
     #[serde(default)] pub long_context_profile: String,
     #[serde(default = "d_inflight")] pub max_inflight_requests: usize,
+    #[serde(default = "d_cooldown")] pub recovery_cooldown_sec: u64,
 }
 fn d_true() -> bool { true }
 fn d_fast() -> String { "qwen4-strata".into() }
 fn d_deep() -> String { "gemma4-31b".into() }
 fn d_inflight() -> usize { 32 }
+fn d_cooldown() -> u64 { 30 }
 
 #[derive(Clone, Debug, Default, Deserialize, Serialize)]
 pub struct Hardware {

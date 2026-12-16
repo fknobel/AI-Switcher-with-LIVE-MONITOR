@@ -41,20 +41,36 @@ fn copy_headers(dst: &mut HeaderMap, src: &HeaderMap, drop_cl: bool) {
     }
 }
 
-fn json_error(status: StatusCode, body: Value) -> Response {
-    let data = serde_json::to_vec(&body).unwrap_or_default();
-    Response::builder().status(status)
-        .header("Content-Type", "application/json")
-        .header("Connection", "close")
-        .header("Content-Length", data.len().to_string())
-        .body(Body::from(data))
-        .unwrap()
+
+/// RAII guard: holds the inflight semaphore permit (and, for POST, the
+/// active-request count) until the response body stream ends or is dropped.
+/// Python parity: ACTIVE_REQUESTS decrements in forward()'s finally — after
+/// the proxy loop, incl. streaming; LAST_ACTIVITY updates on completion; the
+/// request semaphore releases in the server handler's finally.
+pub struct StreamGuard {
+    pub _permit: tokio::sync::OwnedSemaphorePermit,
+    pub active: Option<Arc<AppState>>,
 }
+impl Drop for StreamGuard {
+    fn drop(&mut self) {
+        if let Some(st) = &self.active {
+            st.active.fetch_sub(1, Ordering::Relaxed);
+            st.last_activity.store(crate::epoch_ms(), Ordering::Relaxed);
+        }
+    }
+}
+
+/// S5: hop headers never forwarded to the backend (Python _HOP_HEADERS parity).
+const HOP_HEADERS: [&str; 12] = ["host", "content-length", "connection", "proxy-connection",
+    "proxy-authorization", "proxy-authenticate", "te", "trailer", "transfer-encoding",
+    "upgrade", "keep-alive", "accept-encoding"];
 
 /// Forward one request to the resolved backend; relay SSE unbuffered, collect
 /// for logging when enabled, then log with telemetry (Python forward parity).
 /// force_port overrides route resolution (embeddings direct proxy).
-pub async fn forward(st: &Arc<AppState>, method: &str, path: &str, body: Option<Vec<u8>>, is_anthropic: bool, force_port: Option<u16>) -> Response {
+/// guard: StreamGuard carried to the response body (S4: permit + active count
+/// live until the stream ends/drops); error/collect paths drop it on return.
+pub async fn forward(st: &Arc<AppState>, method: &str, path: &str, body: Option<Vec<u8>>, is_anthropic: bool, force_port: Option<u16>, fwd: Option<&axum::http::HeaderMap>, guard: Option<StreamGuard>) -> Response {
     let cfg = st.cfg.get();
     let t0 = Instant::now();
     let do_log = method == "POST" && cfg.logging.enabled && !cfg.logging.log_dir.is_empty();
@@ -77,14 +93,34 @@ pub async fn forward(st: &Arc<AppState>, method: &str, path: &str, body: Option<
     let url = format!("http://localhost:{}{path}", target_port);
     let mut builder = st.client.request(method.parse().unwrap_or(reqwest::Method::GET), &url);
     if let Some(b) = &body { builder = builder.body(b.clone()); }
-    builder = builder.header("content-type", "application/json");
+    // S5: relay client headers (minus hop headers); default content-type only if absent.
+    if let Some(h) = fwd {
+        for (k, v) in h.iter() {
+            if HOP_HEADERS.contains(&k.as_str()) { continue; }
+            if let Ok(hv) = axum::http::HeaderValue::from_bytes(v.as_bytes()) {
+                builder = builder.header(k, hv);
+            }
+        }
+    }
+    if !fwd.map(|h| h.contains_key(axum::http::header::CONTENT_TYPE)).unwrap_or(false) {
+        builder = builder.header("content-type", "application/json");
+    }
 
     let up = match builder.send().await {
         Ok(u) => u,
-        Err(e) => {
-            // P1: plain 502 (recovery/fallback retry is P3, Python parity there
-            // would trigger ai-switch — out of scope for the data plane).
-            return json_error(StatusCode::BAD_GATEWAY, json!({"error": {"message": e.to_string(), "type": "bad_gateway"}}));
+        Err(_e) => {
+            // S1: structured 503 + Retry-After (Python: recovery cooldown, default
+            // 30 s) with an actionable hint. Auto-recovery (ai-switch) stays P3.
+            let retry = cfg.automation.recovery_cooldown_sec.max(1).to_string();
+            let msg = format!("backend offline (port {target_port}) — ai-router-rs does not auto-recover (P3); run: ai-switch <profile>");
+            let data = serde_json::to_vec(&json!({"error": {"message": msg, "type": "backend_offline"}})).unwrap_or_default();
+            return Response::builder().status(StatusCode::SERVICE_UNAVAILABLE)
+                .header("Content-Type", "application/json")
+                .header("Connection", "close")
+                .header("Retry-After", retry)
+                .header("Content-Length", data.len().to_string())
+                .body(Body::from(data))
+                .unwrap();
         }
     };
     let status = StatusCode::from_u16(up.status().as_u16()).unwrap_or(StatusCode::BAD_GATEWAY);
@@ -127,7 +163,7 @@ pub async fn forward(st: &Arc<AppState>, method: &str, path: &str, body: Option<
     hdrs.remove("transfer-encoding");
     hdrs.remove("connection");
     if !do_log {
-        return (status, hdrs, Body::from_stream(stream)).into_response();
+        return (status, hdrs, Body::from_stream(LogSignal { inner: stream, tx: None, _guard: guard })).into_response();
     }
     let buf = Arc::new(std::sync::Mutex::new(Vec::new()));
     let (buf2, st_c, cfg_c) = (buf.clone(), st.clone(), cfg.clone());
@@ -144,7 +180,7 @@ pub async fn forward(st: &Arc<AppState>, method: &str, path: &str, body: Option<
         r
     });
     let (tx, rx) = tokio::sync::oneshot::channel::<()>();
-    let sig = LogSignal { inner: relay, tx: Some(tx) };
+    let sig = LogSignal { inner: relay, tx: Some(tx), _guard: guard };
     tokio::spawn(async move {
         let _ = rx.await; // fires on stream end OR early drop of the body
         let data = buf2.lock().unwrap().clone();
@@ -162,6 +198,7 @@ pub async fn forward(st: &Arc<AppState>, method: &str, path: &str, body: Option<
 struct LogSignal<S> {
     inner: S,
     tx: Option<tokio::sync::oneshot::Sender<()>>,
+    _guard: Option<StreamGuard>,
 }
 
 impl<S: futures::Stream + Unpin> futures::Stream for LogSignal<S> {

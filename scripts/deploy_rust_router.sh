@@ -98,6 +98,11 @@ for line in sys.stdin:
     ;;
 deploy)
     [ -x "$BIN" ] || { log "binary missing — run: $0 build"; exit 1; }
+    # S11: refuse to deploy when sources are newer than the installed binary.
+    if [ -n "$(find "$CRATE/src" "$CRATE/Cargo.toml" "$CRATE/Cargo.lock" -newer "$BIN" 2>/dev/null | head -1)" ]; then
+        log "ABORT: sources newer than $BIN — run: $0 build first"
+        exit 1
+    fi
     if grep -q "^ExecStart=$BIN$" "$UNIT" 2>/dev/null; then
         log "unit already points at $BIN — keeping existing backups (not creating a rust-only backup)"
     else

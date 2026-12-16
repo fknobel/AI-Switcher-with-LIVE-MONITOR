@@ -22,7 +22,7 @@ use std::sync::Arc;
 const MAX_BODY: usize = 256 * 1024 * 1024;
 const OVERLOAD_BODY: &str = r#"{"error":{"message":"router overloaded, retry later","type":"overloaded"}}"#;
 
-fn epoch_ms() -> u64 {
+pub(crate) fn epoch_ms() -> u64 {
     std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map(|d| d.as_millis() as u64).unwrap_or(0)
 }
 
@@ -105,7 +105,7 @@ fn models_response(st: &Arc<AppState>) -> Response {
     json_response(StatusCode::OK, &serde_json::to_string(&json!({"object": "list", "data": data})).unwrap())
 }
 
-async fn handle_post(st: &Arc<AppState>, path: &str, body: Option<Vec<u8>>) -> Response {
+async fn handle_post(st: &Arc<AppState>, path: &str, body: Option<Vec<u8>>, hdrs: &axum::http::HeaderMap, guard: proxy::StreamGuard) -> Response {
     let cfg = st.cfg.get();
     match path {
         "/v1/messages" => {
@@ -120,24 +120,24 @@ async fn handle_post(st: &Arc<AppState>, path: &str, body: Option<Vec<u8>>) -> R
                 Some(oai) => {
                     let translated = Some(routing::py_dumps(&oai).into_bytes());
                     let final_body = mutate_chat_body(translated);
-                    proxy::forward(st, "POST", "/v1/chat/completions", final_body, true, None).await
+                    proxy::forward(st, "POST", "/v1/chat/completions", final_body, true, None, Some(hdrs), Some(guard)).await
                 }
                 // Python: path switches to /v1/chat/completions whenever a body is
                 // present (even if translation fails); empty body keeps /v1/messages.
                 None => {
                     let fwd_path = if body.is_some() { "/v1/chat/completions" } else { path };
-                    proxy::forward(st, "POST", fwd_path, body, true, None).await
+                    proxy::forward(st, "POST", fwd_path, body, true, None, Some(hdrs), Some(guard)).await
                 },
             }
         }
         "/v1/chat/completions" => {
             let final_body = mutate_chat_body(body);
-            proxy::forward(st, "POST", path, final_body, false, None).await
+            proxy::forward(st, "POST", path, final_body, false, None, Some(hdrs), Some(guard)).await
         }
         "/v1/embeddings" => {
             // P1 deviation: direct proxy to the embedding port; the ai-switch
             // worker autostart (Python ensure_embedding_worker) is P3 control glue.
-            proxy::forward(st, "POST", path, body, false, Some(cfg.ports.embedding)).await
+            proxy::forward(st, "POST", path, body, false, Some(cfg.ports.embedding), Some(hdrs), Some(guard)).await
         }
         _ => json_response(StatusCode::NOT_IMPLEMENTED,
             &format!(r#"{{"error":{{"message":"{path} not implemented in ai-router-rs (P1)","type":"not_implemented"}}}}"#)),
@@ -150,7 +150,6 @@ async fn handle_all(st: Arc<AppState>, req: Request) -> Response {
         Ok(p) => p,
         Err(_) => return json_response(StatusCode::SERVICE_UNAVAILABLE, OVERLOAD_BODY),
     };
-    let _permit = permit;
 
     let method = req.method().clone();
     if method != axum::http::Method::GET && method != axum::http::Method::POST {
@@ -160,7 +159,10 @@ async fn handle_all(st: Arc<AppState>, req: Request) -> Response {
     if !host_ok(req.headers()) {
         return json_response(StatusCode::FORBIDDEN, r#"{"error":{"message":"host not allowed"}}"#);
     }
-    let path = req.uri().path().to_string();
+    // S5: client headers ride along to the backend (hop headers stripped in forward()).
+    let hdrs = req.headers().clone();
+    // N1: keep the query string (Python parity: self.path includes ?query).
+    let path = req.uri().path_and_query().map(|q| q.as_str().to_string()).unwrap_or_else(|| "/".to_string());
 
     if method == axum::http::Method::GET {
         // Status/model listings do not count as real traffic (Python parity).
@@ -170,7 +172,10 @@ async fn handle_all(st: Arc<AppState>, req: Request) -> Response {
             _ => {}
         }
         st.last_activity.store(epoch_ms(), Ordering::Relaxed);
-        return proxy::forward(&st, "GET", &path, None, false, None).await;
+        // S4: permit lives until the GET response body ends/drops (Python:
+        // handler-level semaphore releases in its finally).
+        let guard = proxy::StreamGuard { _permit: permit, active: None };
+        return proxy::forward(&st, "GET", &path, None, false, None, Some(&hdrs), Some(guard)).await;
     }
 
     // POST body guards (Python _read_body): chunked -> 400; unparseable, negative
@@ -196,11 +201,13 @@ async fn handle_all(st: Arc<AppState>, req: Request) -> Response {
     let body = if raw.is_empty() { None } else { Some(raw.to_vec()) };
 
     // Counted real traffic (Python: every POST increments ACTIVE_REQUESTS).
+    // S4: the guard carries permit + count into the response body — released
+    // exactly once when the stream ends or is dropped (Python: forward()'s
+    // finally runs after the proxy loop, incl. streaming).
     st.active.fetch_add(1, Ordering::Relaxed);
     st.last_activity.store(epoch_ms(), Ordering::Relaxed);
-    let result = handle_post(&st, &path, body).await;
-    st.active.fetch_sub(1, Ordering::Relaxed);
-    result
+    let guard = proxy::StreamGuard { _permit: permit, active: Some(st.clone()) };
+    handle_post(&st, &path, body, &hdrs, guard).await
 }
 
 #[tokio::main]

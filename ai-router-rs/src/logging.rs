@@ -10,6 +10,10 @@ use std::sync::Mutex;
 /// One active log file per (dir, engine, model) triple (Python ACTIVE_LOG).
 struct ActiveLog { dir: String, key: String, path: PathBuf }
 static ACTIVE_LOG: Mutex<Option<ActiveLog>> = Mutex::new(None);
+/// N2: serializes the whole update_index read-modify-write. Without it two
+/// concurrent loggers read the same aggregates, both write them back (lost
+/// update) and race on the shared ai_logs_index.json.tmp name.
+static INDEX_LOCK: Mutex<()> = Mutex::new(());
 
 fn now_ts() -> String {
     // %Y-%m-%d %H:%M:%S — chrono-free, from SystemTime (UTC like Python local? Python
@@ -104,6 +108,7 @@ pub async fn write_log(cfg: &Config, target_port: u16, method: &str, path: &str,
 /// Incremental aggregate update of ai_logs_index.json — exact Python update_index parity:
 /// per-file record with tokens, tg/pp min/max, token-weighted averages, atomic tmp+rename.
 fn update_index(dir: &Path, filename: &str, log_path: &Path, engine: &str, model: &str, ts: &str, tele: Option<&Value>) {
+    let _idx_guard = INDEX_LOCK.lock().unwrap(); // N2: no lost aggregates under concurrency
     let idx_path = dir.join("ai_logs_index.json");
     let mut idx: Value = std::fs::read_to_string(&idx_path).ok()
         .and_then(|s| serde_json::from_str(&s).ok())
