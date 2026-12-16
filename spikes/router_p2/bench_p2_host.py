@@ -204,7 +204,8 @@ def main():
         for p in procs:
             p.send_signal(signal.SIGTERM)
         shutil.rmtree(BASE, ignore_errors=True)
-    out = os.path.join(os.path.dirname(os.path.abspath(__file__)), "P2_RESULTS.json")
+    # Repo mount on /mnt may be read-only for the user; write results to $HOME.
+    out = os.path.expanduser("~/P2_RESULTS.json")
     json.dump(results, open(out, "w"), indent=2)
     print(f"results: {out}")
 

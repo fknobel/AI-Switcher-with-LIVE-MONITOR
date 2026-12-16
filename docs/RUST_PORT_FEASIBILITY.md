@@ -248,3 +248,33 @@ fails (test_13/18/20) — no regression.
 
 **Open before production switch**: re-run P0 benchmark on Z840 against real
 llama.cpp/strata backends; wire systemd ExecStart behind a feature flag.
+
+## 13. P2 Results — Real Backends on Z840 (2026-12-16)
+
+Harness `spikes/router_p2/bench_p2_host.py` against the LIVE strata backend
+(qwen4-strata, 8081), isolated configs (auto-switch OFF, logging OFF, ports
+18185/18186), P0 §11 methodology (per-round median vs. same-round direct).
+
+| Metric | conc 8 | conc 32 |
+| --- | --- | --- |
+| Overhead p50 Python | +3.8 ms | +9.7 ms |
+| Overhead p50 Rust | +2.6 ms (+32 %) | +9.7 ms (+1 %) |
+| TTFB p50 Python → Rust | 677 → 594 ms (−12 %) | 2638 → 2540 ms (−3.7 %) |
+| Peak RSS Python / Rust | 33.0 / 14.2 MB | same |
+
+Robustness: the first run crashed at conc 32 with `ConnectionResetError` —
+the Python router's `ThreadingHTTPServer` listens with the **default backlog
+(5)** and resets burst connections; hyper/axum shows no such limit. The bench
+now retries (3x) and counts final failures (0/0/0 in the clean run).
+
+Interpretation: at conc 32 the real backend contributes ~2.6 s of queueing,
+so router overhead (~10 ms for BOTH routers) is noise — the §9 "≥30 %
+overhead reduction" criterion was derived from the P0 mock benchmark (pure
+overhead, −59 % at conc 32) and does not transfer to a saturated real
+backend. What P2 shows: no overhead regression, RSS −57 % (14.2 vs 33.0 MB;
+Python exceeds the old 30 MB budget), TTFB −4…−12 %, and no connection
+resets under burst (Rust).
+
+Verdict: **GO** for the ExecStart switch (RSS, TTFB, burst robustness;
+overhead neutral at saturation). Optional follow-up: raise
+`request_queue_size` on the Python router to close the backlog gap.
