@@ -38,6 +38,7 @@ pub struct Automation {
     #[serde(default = "d_fast")] pub fast_profile: String,
     #[serde(default = "d_deep")] pub deep_profile: String,
     #[serde(default)] pub long_context_profile: String,
+    #[serde(default = "d_switch_timeout")] pub switch_timeout_sec: u64,
     #[serde(default = "d_inflight")] pub max_inflight_requests: usize,
     #[serde(default = "d_cooldown")] pub recovery_cooldown_sec: u64,
 }
@@ -46,6 +47,19 @@ fn d_fast() -> String { "qwen4-strata".into() }
 fn d_deep() -> String { "gemma4-31b".into() }
 fn d_inflight() -> usize { 32 }
 fn d_cooldown() -> u64 { 30 }
+fn d_switch_timeout() -> u64 { 90 }
+
+#[derive(Clone, Debug, Deserialize, Serialize)]
+pub struct EmbeddingsCfg {
+    #[serde(default = "d_true")] pub enabled: bool,
+    #[serde(default = "d_true")] pub auto_start: bool,
+}
+
+// Python parity: cfg.get("embeddings", {}).get("enabled", True) — a MISSING block
+// must default to enabled/auto_start true, not derive(Default)'s false.
+impl Default for EmbeddingsCfg {
+    fn default() -> Self { Self { enabled: true, auto_start: true } }
+}
 
 #[derive(Clone, Debug, Default, Deserialize, Serialize)]
 pub struct Hardware {
@@ -71,6 +85,9 @@ fn default_max_context() -> u64 {
 pub struct PathsCfg {
     #[serde(default)] pub base_dir: String,
     #[serde(default)] pub strata_log: String,
+    #[serde(default)] pub ideogram_gen: String,
+    #[serde(default)] pub comfy_output_dir: String,
+    #[serde(default)] pub comfyui_dir: String,
 }
 
 #[derive(Clone, Debug, Default, Deserialize, Serialize)]
@@ -85,6 +102,7 @@ pub struct Config {
     #[serde(default)] pub paths: PathsCfg,
     #[serde(default)] pub services: Services,
     #[serde(default)] pub profiles: Vec<Profile>,
+    #[serde(default)] pub embeddings: EmbeddingsCfg,
 }
 
 /// Config cache keyed on file mtime — one stat() per request, reload on change.

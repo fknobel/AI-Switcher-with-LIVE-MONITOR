@@ -3,9 +3,11 @@
 //! Python reference: scripts/ai-router.py. Config: ~/.config/ai-switcher/config.json.
 mod anthropic;
 mod config;
+mod ideogram;
 mod logging;
 mod proxy;
 mod routing;
+mod switching;
 mod telemetry;
 
 use axum::body::Body;
@@ -120,24 +122,43 @@ async fn handle_post(st: &Arc<AppState>, path: &str, body: Option<Vec<u8>>, hdrs
                 Some(oai) => {
                     let translated = Some(routing::py_dumps(&oai).into_bytes());
                     let final_body = mutate_chat_body(translated);
-                    proxy::forward(st, "POST", "/v1/chat/completions", final_body, true, None, Some(hdrs), Some(guard)).await
+                    // Python parity: ensure the target backend is running (ai-switch).
+                    match switching::ensure_requested_model(st, final_body, false, "").await {
+                        (true, _, b) => proxy::forward(st, "POST", "/v1/chat/completions", b, true, None, Some(hdrs), Some(guard)).await,
+                        (false, err, _) => switching::switch_error_response(&err),
+                    }
                 }
                 // Python: path switches to /v1/chat/completions whenever a body is
                 // present (even if translation fails); empty body keeps /v1/messages.
                 None => {
                     let fwd_path = if body.is_some() { "/v1/chat/completions" } else { path };
-                    proxy::forward(st, "POST", fwd_path, body, true, None, Some(hdrs), Some(guard)).await
+                    match switching::ensure_requested_model(st, body, false, "").await {
+                        (true, _, b) => proxy::forward(st, "POST", fwd_path, b, true, None, Some(hdrs), Some(guard)).await,
+                        (false, err, _) => switching::switch_error_response(&err),
+                    }
                 },
             }
         }
         "/v1/chat/completions" => {
             let final_body = mutate_chat_body(body);
-            proxy::forward(st, "POST", path, final_body, false, None, Some(hdrs), Some(guard)).await
+            // Python parity: ensure the target backend is running (ai-switch).
+            match switching::ensure_requested_model(st, final_body, false, "").await {
+                (true, _, b) => proxy::forward(st, "POST", path, b, false, None, Some(hdrs), Some(guard)).await,
+                (false, err, _) => switching::switch_error_response(&err),
+            }
+        }
+        "/v1/images/generations" => {
+            // Ideogram hook (Python parity): exclusive ideogram-gen run.
+            // /v1/images/edits + chat-edit hooks are P2, not ported yet (501).
+            ideogram::handle_generations(st, body).await
         }
         "/v1/embeddings" => {
-            // P1 deviation: direct proxy to the embedding port; the ai-switch
-            // worker autostart (Python ensure_embedding_worker) is P3 control glue.
-            proxy::forward(st, "POST", path, body, false, Some(cfg.ports.embedding), Some(hdrs), Some(guard)).await
+            // Python parity: ensure the embedding worker (ai-switch embed-on) first.
+            match switching::ensure_embedding_worker(st).await {
+                (true, _) => proxy::forward(st, "POST", path, body, false, Some(cfg.ports.embedding), Some(hdrs), Some(guard)).await,
+                (false, err) => json_response(StatusCode::SERVICE_UNAVAILABLE,
+                    &serde_json::to_string(&json!({"error": {"message": err, "type": "embedding_worker_error"}})).unwrap()),
+            }
         }
         _ => json_response(StatusCode::NOT_IMPLEMENTED,
             &format!(r#"{{"error":{{"message":"{path} not implemented in ai-router-rs (P1)","type":"not_implemented"}}}}"#)),
@@ -170,6 +191,12 @@ async fn handle_all(st: Arc<AppState>, req: Request) -> Response {
             "/v1/status" => return status_response(&st).await,
             "/v1/models" => return models_response(&st),
             _ => {}
+        }
+        // Ideogram output serving (Python parity: checked before generic GET proxying).
+        if path.starts_with("/ideogram-out/") {
+            if let Some(r) = ideogram::serve_out(&st, &path).await {
+                return r;
+            }
         }
         st.last_activity.store(epoch_ms(), Ordering::Relaxed);
         // S4: permit lives until the GET response body ends/drops (Python:
@@ -223,6 +250,9 @@ async fn main() {
         sem: Arc::new(tokio::sync::Semaphore::new(max_inflight)),
         active: AtomicI64::new(0),
         last_activity: AtomicU64::new(crate::proxy::epoch_ms()),
+        gen_lock: Arc::new(tokio::sync::Semaphore::new(1)),
+        switch_lock: Arc::new(tokio::sync::Mutex::new(())),
+        last_recovery: Arc::new(std::sync::Mutex::new(std::collections::HashMap::new())),
     });
     let app = Router::new().fallback({
         let st2 = st.clone();
