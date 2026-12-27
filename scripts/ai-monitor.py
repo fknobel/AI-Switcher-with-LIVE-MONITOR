@@ -1,6 +1,6 @@
 #!/usr/bin/env python3
 """
-Real-time terminal dashboard for AI-Switcher (v1.22).
+Real-time terminal dashboard for AI-Switcher (v1.24).
 Displays GPU metrics, live Tok/W efficiency, NUMA memory locality (or single-socket UMA),
 KV-cache occupancy, active router/embedding states, model-switch events, and
 Ideogram 4.6 / ComfyUI image-engine status (on-demand service, session tracking).
@@ -123,6 +123,13 @@ def get_comfy_status(cfg):
         pass
     return {"port": port, "up": tcp_up(port), "svc_active": svc_active}
 
+def fmt_block(name, state, lines):
+    """Uniform engine block: '  <Name>      : <state>' + aligned detail lines."""
+    print(f"  {name:<10}: {state}")
+    for l in lines:
+        print(f"    {l}")
+
+
 if __name__ == "__main__":
     prev_tok, prev_t, llama_samples = 0.0, 0.0, []
     prev_model, last_switch = None, None                         # model-switch flash tracking
@@ -138,6 +145,11 @@ if __name__ == "__main__":
             parts = [x.strip() for x in gpu.split(",")]
             gpu_util, mem_mb, temp_c, watts = int(float(parts[0])), int(float(parts[1])), int(float(parts[2])), float(parts[3])
             r_stat = fetch_json(f"http://127.0.0.1:{p_router}/v1/status")
+            if r_stat and not r_stat.get("active_model") and is_port_open(p_strata):
+                for _svc, _mid in ((cfg["services"].get("strata_heretic", "heretic-strata"), "heretic-v3-strata"), (cfg["services"].get("strata", "qwen4-strata"), "qwen4-strata")):
+                    if subprocess.call(["systemctl", "is-active", "--quiet", _svc]) == 0:
+                        r_stat["active_model"] = _mid
+                        break
             emb_tag = " | Emb: ON" if (r_stat and r_stat.get("embedding_active")) else ""
             r_str = (f"Model: {r_stat.get('active_model') or 'none'} | Req: {r_stat.get('active_requests', 0)}{emb_tag}" if r_stat else "Router: offline")
             # Model-switch visibility: flash "old -> new" in the header for 60 s after a change
@@ -149,56 +161,111 @@ if __name__ == "__main__":
             sw_tag = ""
             if last_switch and time.time() - last_switch[0] < 60:
                 sw_tag = f" | switch: {last_switch[1]} -> {last_switch[2]} ({time.time() - last_switch[0]:.0f}s ago)"
-            print(f"=== AI LIVE-MONITOR v1.22 ({time.strftime('%H:%M:%S')}) [{r_str}{sw_tag}] ===")
+            print(f"=== AI LIVE-MONITOR v1.24 ({time.strftime('%H:%M:%S')}) [{r_str}{sw_tag}] ===")
             print(f"GPU: {gpu_util}% | VRAM: {mem_mb} MiB | {temp_c}°C | {watts:.0f}W | {get_numa_locality_status(cfg)}\n")
 
             if is_port_open(p_strata):
                 st = parse_strata_session(cfg["paths"]["strata_log"])
                 state = "⚡ GENERATING..." if gpu_util > 25 else "Ready (Idle)"
+                lines = []
                 if st and not st.get("ready"):
                     eff = f" ({st['tg_last']/watts:.2f} Tok/W)" if watts > 10 and gpu_util > 25 else ""
                     c_str = f" | Cache: {st['cache']}" if st["cache"] else ""
-                    print(f"  Strata (XL) : {state} ({st['reqs']} Req{c_str})")
-                    print(f"    TG Tok/s  : Last {st['tg_last']:5.1f}{eff} | Min {st['tg_min']:5.1f} | Avg {st['tg_avg']:5.1f} | Max {st['tg_max']:5.1f}")
-                    print(f"    PP Tok/s  : Last {st['pp_last']:6.1f} | Min {st['pp_min']:6.1f} | Avg {st['pp_avg']:6.1f} | Max {st['pp_max']:6.1f}")
-                    print(f"    Tokens    : In {st['in_reused']+st['in_read']:,} ({st['in_read']:,} new / {st['in_reused']:,} Cache) | Out {st['out_tok']:,}")
+                    state += f" ({st['reqs']} Req{c_str})"
+                    lines.append(f"TG Tok/s  : Last {st['tg_last']:5.1f}{eff} | Min {st['tg_min']:5.1f} | Avg {st['tg_avg']:5.1f} | Max {st['tg_max']:5.1f}")
+                    lines.append(f"PP Tok/s  : Last {st['pp_last']:6.1f} | Min {st['pp_min']:6.1f} | Avg {st['pp_avg']:6.1f} | Max {st['pp_max']:6.1f}")
+                    lines.append(f"Tokens    : In {st['in_reused']+st['in_read']:,} ({st['in_read']:,} new / {st['in_reused']:,} Cache) | Out {st['out_tok']:,}")
                 else:
-                    print(f"  Strata (XL) : {state} (waiting for first request)")
+                    state += " (waiting for first request)"
+                fmt_block("Strata", state, lines)
             else:
-                print("  Strata (XL) : [offline]")
+                fmt_block("Strata", "[offline]", [])
 
-            m = get_llama_metrics(p_llama)
-            if m is None:
-                oom_msg = "[offline]"
-                svc_l = cfg.get("services", {}).get("llamacpp", "qwen4")
-                if subprocess.call(["systemctl", "is-failed", "--quiet", svc_l]) == 0:
-                    try:
-                        jl = subprocess.check_output(["journalctl", "-u", svc_l, "-n", "20", "--no-pager"], text=True, stderr=subprocess.DEVNULL)
-                        if any(k in jl for k in ("cudaMalloc failed: out of memory", "failed to allocate CUDA", "failed to allocate buffer for kv cache")):
-                            oom_msg = "[!] VRAM OOM (failed — reduce context -c or use kv_type=q4_0)"
-                    except Exception:
-                        pass
-                print(f"\n  llama.cpp   : {oom_msg}")
-                prev_tok, llama_samples = 0.0, []
+            # --- Seppia (on-demand bare-metal engine, user unit; base :8090, heretic :8091) ---
+            print()
+            sp = None
+            seppia_label = "Seppia"
+            seppia_targets = []
+            seen_sp_ports = set()
+            for p in cfg.get("profiles", []):
+                if str(p.get("engine", "")).lower() == "seppia":
+                    pt = int(p.get("port") or cfg.get("ports", {}).get("seppia", 8090))
+                    if pt not in seen_sp_ports:
+                        seen_sp_ports.add(pt)
+                        seppia_targets.append((pt, f"Seppia ({p.get('badge') or p['id']})"))
+            for pkey, lbl in (("seppia", "Seppia"), ("seppia_heretic", "Seppia·Heretic")):
+                pt = int(cfg.get("ports", {}).get(pkey, 8090 if pkey == "seppia" else 8091))
+                if pt not in seen_sp_ports:
+                    seen_sp_ports.add(pt)
+                    seppia_targets.append((pt, lbl))
+            for pt, lbl in seppia_targets:
+                cand = fetch_json(f"http://127.0.0.1:{pt}/v1/stats", timeout=0.5)
+                if cand:
+                    sp, seppia_label = cand, lbl
+                    break
+            if sp:
+                q = sp.get("queue") or {}
+                state = "⚡ GENERATING..." if (q.get("running") or gpu_util > 25) else "Ready (Idle)"
+                lr = sp.get("last_request") or {}
+                kv = sp.get("kv") or {}
+                dk = (sp.get("drafter") or {}).get("kind") or "off"
+                lines = []
+                if lr.get("generated_tokens"):
+                    lines.append(f"TG Tok/s  : Last {lr.get('decode_tok_s', 0):5.1f} | spec {lr.get('spec_tokens_per_round', 0):.2f}/rnd ({dk})")
+                    lines.append(f"PP Tok/s  : Last {lr.get('prefill_tok_s', 0):6.1f} | TTFT {lr.get('ttft_s', 0):.2f}s")
+                    pt, rt = int(lr.get("prompt_tokens") or 0), int(lr.get("reused_tokens") or 0)
+                    lines.append(f"Tokens    : In {pt:,} ({pt - rt:,} new / {rt:,} Cache) | Out {int(lr.get('generated_tokens')):,}")
+                if kv.get("max_tokens"):
+                    lines.append(f"KV-Cache  : {int(kv.get('used_tokens') or 0):,} / {int(kv['max_tokens']):,} Tokens ({kv.get('format', '?')})")
+                fmt_block(seppia_label, state, lines)
             else:
-                g_tok, g_sec, p_tok, p_sec = m
-                now = time.time()
-                live = (g_tok - prev_tok) / (now - prev_t) if prev_tok > 0 and g_tok > prev_tok and (now - prev_t) > 0 else 0.0
-                if live > 1.0: llama_samples.append(live)
-                prev_tok, prev_t = g_tok, now
-                tg_avg, pp_avg = (g_tok / g_sec) if g_sec > 0 else 0.0, (p_tok / p_sec) if p_sec > 0 else 0.0
-                tg_min, tg_max = (min(llama_samples), max(llama_samples)) if llama_samples else (tg_avg, tg_avg)
-                eff = f" ({live/watts:.2f} Tok/W)" if live > 0.5 and watts > 10 else ""
-                status = f"⚡ ACTIVE: {live:5.1f} Tok/s{eff}" if live > 0.5 else "Ready (Idle)"
-                print(f"\n  llama.cpp   : {status}")
-                print(f"    TG Tok/s  : Min {tg_min:5.1f} | Avg {tg_avg:5.1f} | Max {tg_max:5.1f}")
-                print(f"    PP Tok/s  : Avg {pp_avg:6.1f}")
-                print(f"    Tokens    : In {int(p_tok):,} | Out {int(g_tok):,}")
-                kv = get_llama_kv_info(p_llama)
-                if kv and kv["total"] > 0:
-                    warn = " [! >85% Context-Limit]" if kv["pct"] >= 85.0 else ""
-                    print(f"    KV-Cache  : {kv['used']:,} / {kv['total']:,} Tokens ({kv['pct']}%){warn} | Slots: {kv['active_slots']}/{kv['slots']}")
+                fmt_block(seppia_label, "[offline]", [])
+
+            print()
+            active_id = (r_stat.get("active_model") if r_stat else "") or ""
+            active_prof = next((p for p in cfg.get("profiles", []) if p.get("id") == active_id), {})
+            active_eng = str(active_prof.get("engine", "")).lower()
+            m = get_llama_metrics(p_llama)
+            port_up = tcp_up(p_llama)
+            svc_l = cfg.get("services", {}).get("llamacpp", "qwen4")
+            oom_msg = "[offline]"
+            if subprocess.call(["systemctl", "is-failed", "--quiet", svc_l]) == 0:
+                try:
+                    jl = subprocess.check_output(["journalctl", "-u", svc_l, "-n", "20", "--no-pager"], text=True, stderr=subprocess.DEVNULL)
+                    if any(k in jl for k in ("cudaMalloc failed: out of memory", "failed to allocate CUDA", "failed to allocate buffer for kv cache")):
+                        oom_msg = "[!] VRAM OOM (failed — reduce context -c or use kv_type=q4_0)"
+                except Exception:
+                    pass
+
+            for eng_key, eng_title in (("llamacpp", "llama.cpp"), ("llamampere", "llamAmpere")):
+                is_selected = (active_eng == eng_key) or (eng_key == "llamacpp" and active_eng not in ("llamampere", "seppia", "strata", "comfyui") and (m is not None or port_up))
+                if not is_selected or (m is None and not port_up):
+                    fmt_block(eng_title, oom_msg if is_selected else "[offline]", [])
+                elif m is None and port_up:
+                    fmt_block(eng_title, "Loading weights...", [])
+                else:
+                    g_tok, g_sec, p_tok, p_sec = m
+                    now = time.time()
+                    live = (g_tok - prev_tok) / (now - prev_t) if prev_tok > 0 and g_tok > prev_tok and (now - prev_t) > 0 else 0.0
+                    if live > 1.0: llama_samples.append(live)
+                    prev_tok, prev_t = g_tok, now
+                    tg_avg, pp_avg = (g_tok / g_sec) if g_sec > 0 else 0.0, (p_tok / p_sec) if p_sec > 0 else 0.0
+                    tg_min, tg_max = (min(llama_samples), max(llama_samples)) if llama_samples else (tg_avg, tg_avg)
+                    eff = f" ({live/watts:.2f} Tok/W)" if live > 0.5 and watts > 10 else ""
+                    status = f"⚡ ACTIVE: {live:5.1f} Tok/s{eff}" if live > 0.5 else "Ready (Idle)"
+                    lines = [f"TG Tok/s  : Min {tg_min:5.1f} | Avg {tg_avg:5.1f} | Max {tg_max:5.1f}",
+                             f"PP Tok/s  : Avg {pp_avg:6.1f}",
+                             f"Tokens    : In {int(p_tok):,} | Out {int(g_tok):,}"]
+                    kv = get_llama_kv_info(p_llama)
+                    if kv and kv["total"] > 0:
+                        warn = " [! >85% Context-Limit]" if kv["pct"] >= 85.0 else ""
+                        lines.append(f"KV-Cache  : {kv['used']:,} / {kv['total']:,} Tokens ({kv['pct']}%){warn} | Slots: {kv['active_slots']}/{kv['slots']}")
+                    fmt_block(eng_title, status, lines)
+                print()
+            if m is None and not port_up:
+                prev_tok, llama_samples = 0.0, []
             # --- Ideogram 4.6 / ComfyUI (on-demand): visible sessions + switch events ---
+            print()
             c = get_comfy_status(cfg)
             now_t = time.time()
             if c["up"] and not comfy_prev_up:
@@ -210,10 +277,9 @@ if __name__ == "__main__":
             last_tag = f" | last run: {comfy_last[1]:.0f} s long" if comfy_last else ""
             if c["up"]:
                 run_tag = f"RUNNING ({now_t - comfy_up_since:.0f}s)" if comfy_up_since else "ready (idle)"
-                print(f"\n  Ideogram: ComfyUI ON (:{c['port']}) | {run_tag}{last_tag}")
+                fmt_block("Ideogram", run_tag + last_tag, [])
             else:
-                print(f"\n  Ideogram: ComfyUI OFF (:8188) | service: "
-                      f"{'active' if c['svc_active'] else 'inactive (on-demand)'}{last_tag}")
+                fmt_block("Ideogram", f"[offline] | service: {'active' if c['svc_active'] else 'inactive (on-demand)'}" + last_tag, [])
             time.sleep(0.8)
     except KeyboardInterrupt:
         print("\nMonitor stopped.")

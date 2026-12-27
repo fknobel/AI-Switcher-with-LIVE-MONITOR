@@ -5,7 +5,7 @@ Supports both single-socket desktop hosts and multi-socket NUMA workstations.
 """
 import sys, os, re, glob, json, shutil, subprocess, time, urllib.request
 sys.path.insert(0, "/mnt/programme/Local_Ai/Basic_Config")
-from ai_config import load_config
+from ai_config import load_config, CONFIG_PATH
 from ai_ide_sync import sync_all_ides
 
 def notify(title, body, urgency="normal"):
@@ -69,6 +69,90 @@ def resolve_embedding_model(cfg):
         matches = sorted(glob.glob(pat if os.path.isabs(pat) else os.path.join(mdir, pat)))
         if matches: return matches[0]
     return None
+
+def _flip_auto_switch(path, want):
+    """Set automation.auto_switch_on_request in the switcher config (regex, assert-like)."""
+    with open(path) as f:
+        s = f.read()
+    s2, n = re.subn(r'("auto_switch_on_request"\s*:\s*)(true|false)', lambda m: m.group(1) + want, s)
+    if n == 1:
+        with open(path, "w") as f:
+            f.write(s2)
+
+
+def seppia_window_enter():
+    """Disable router auto-switch + mask strata during a manual switch window.
+
+    The router's auto-recovery otherwise re-starts strata — and stops the seppia
+    unit mid-load — the moment a client request hits :8085 while the backend is
+    down (observed racing `ai-switch seppia`). A florian-context watchdog was
+    also seen restarting strata ~5 s after a stop; masking the unit blocks any
+    restarter for the duration. Backup taken once.
+    """
+    path = CONFIG_PATH  # SUDO_USER-aware (ai-switch runs as root via sudo)
+    bak = path + ".pre-seppia-switch"
+    if not os.path.exists(bak):
+        shutil.copy2(path, bak)
+    _flip_auto_switch(path, "false")
+    for u in ("qwen4-strata", "heretic-strata"):
+        subprocess.run(["sudo", "-n", "/usr/bin/systemctl", "mask", u],
+                       stderr=subprocess.DEVNULL, stdout=subprocess.DEVNULL)
+
+
+def seppia_window_exit():
+    """Unmask strata + restore router auto-switch after leaving a seppia window."""
+    for u in ("qwen4-strata", "heretic-strata"):
+        subprocess.run(["sudo", "-n", "/usr/bin/systemctl", "unmask", u],
+                       stderr=subprocess.DEVNULL, stdout=subprocess.DEVNULL)
+    path = CONFIG_PATH
+    bak = path + ".pre-seppia-switch"
+    if os.path.exists(bak):
+        shutil.copy2(bak, path)
+        os.remove(bak)
+
+
+def seppia_unit_ctl(action, unit="seppia"):
+    """Start/stop a seppia systemd USER unit. Works from root via sudo -u <user>.
+
+    Seppia runs as a user service (unbounded cgroup, no root unit file needed);
+    from a root context address the user manager through its runtime dir/bus.
+    `unit` selects the variant (default: the base seppia unit; heretic-v3 uses
+    its own seppia-heretic unit on a dedicated port).
+    Returns True on success; prints captured output on failure for diagnosis.
+    """
+    import pwd
+    user = os.environ.get("SUDO_USER") or os.environ.get("USER") or "florian-knobel"
+    try:
+        uid = pwd.getpwnam(user).pw_uid
+    except KeyError:
+        uid = 1000
+    env = dict(os.environ,
+               XDG_RUNTIME_DIR=f"/run/user/{uid}",
+               DBUS_SESSION_BUS_ADDRESS=f"unix:path=/run/user/{uid}/bus")
+    # sudo strips the env vars (env_reset) — re-inject them via `env` so
+    # systemctl --user can find the user bus.
+    r = subprocess.run(["sudo", "-u", user, "env",
+                        f"XDG_RUNTIME_DIR=/run/user/{uid}",
+                        f"DBUS_SESSION_BUS_ADDRESS=unix:path=/run/user/{uid}/bus",
+                        "systemctl", "--user", action, unit],
+                       capture_output=True, text=True)
+    if r.returncode != 0:
+        print(f"[ERR] seppia unit {action} failed (rc={r.returncode}): {r.stdout.strip()} {r.stderr.strip()}")
+    return r.returncode == 0
+
+
+def seppia_units_stop():
+    """Stop ALL configured seppia user units; missing/inactive units are fine."""
+    units = {"seppia", "seppia-heretic", "seppia-mistral5"}
+    try:
+        for pr in load_config().get("profiles", []):
+            if str(pr.get("engine", "")).lower() == "seppia" and pr.get("seppia_unit"):
+                units.add(pr["seppia_unit"])
+    except Exception:
+        pass
+    for u in sorted(units):
+        seppia_unit_ctl("stop", u)
+
 
 def start_embedding_service(cfg):
     """Start dedicated zero-VRAM CPU embedding worker (llama-server --embedding) on background node."""
@@ -178,7 +262,7 @@ def get_running_llamacpp_profile(cfg):
             return None
         desc = subprocess.check_output(["systemctl", "show", "-p", "Description", "--value", svc], text=True, timeout=1).strip()
         for p in cfg.get("profiles", []):
-            if p.get("engine") == "llamacpp" and (p["desc"] in desc or p["id"] in desc.lower()):
+            if str(p.get("engine", "")).lower() in ("llamacpp", "llamampere") and (p["desc"] in desc or p["id"] in desc.lower()):
                 return p["id"]
     except Exception:
         pass
@@ -302,7 +386,7 @@ def main():
 
     if mode == "preload":
         target = args[1] if len(args) > 1 else "all"
-        targets = [p for p in cfg.get("profiles", []) if p.get("engine") == "llamacpp" and (target == "all" or p["id"] == target)]
+        targets = [p for p in cfg.get("profiles", []) if str(p.get("engine", "")).lower() in ("llamacpp", "llamampere") and (target == "all" or p["id"] == target)]
         if not targets: print(f"No GGUF profile matched: {target}"); sys.exit(1)
         for p in targets:
             files = resolve_model_files(cfg, p)
@@ -322,6 +406,8 @@ def main():
 
     if mode == "off":
         if save_slot_cache(cfg): print("[CACHE] Saved active KV-cache slot snapshot.")
+        seppia_window_exit()
+        seppia_units_stop()
         subprocess.run(["sudo", "systemctl", "stop", svc_llama, svc_strata, svc_heretic, svc_comfy, svc_emb], stderr=subprocess.DEVNULL)
         apply_gpu_hook(cfg, "idle")
         print("[OK] All AI services stopped – full VRAM capacity freed!")
@@ -331,14 +417,54 @@ def main():
     prof = profiles.get(mode)
     if not prof: print(f"Unknown profile: {mode}"); sys.exit(1)
 
-    ok, msg = check_vram_guard(cfg, prof)
-    if not ok:
-        print(f"[BLOCKED] {msg}"); notify("AI-Switcher VRAM Guard", msg, "critical"); sys.exit(2)
-    print(f"[INFO] {msg}")
+    # Leaving a seppia window (or swapping between seppia variants): stop the
+    # running unit(s) + restore flag BEFORE the VRAM guard, otherwise seppia's
+    # ~21 GB blocks the guard and the switch never happens. A target that is
+    # already healthy (re-switch to the same unit) is left untouched.
+    target_healthy = False
+    if prof.get("engine") == "seppia":
+        try:
+            target_healthy = urllib.request.urlopen(
+                f"http://127.0.0.1:{int(prof.get('port') or 8090)}/v1/models", timeout=2).status == 200
+        except Exception:
+            target_healthy = False
+    if not target_healthy and subprocess.call(["pgrep", "-f", "seppia.* serve"], stdout=subprocess.DEVNULL) == 0:
+        seppia_units_stop()
+        for _ in range(40):  # fast 0.25s poll until VRAM is released
+            try:
+                free = int(subprocess.check_output(
+                    ["nvidia-smi", "--query-gpu=memory.free", "--format=csv,noheader,nounits"],
+                    text=True).strip().splitlines()[0])
+                if free >= int(prof.get("min_vram_mb", 15000)):
+                    break
+            except Exception:
+                pass
+            time.sleep(0.25)
+    if prof.get("engine") != "seppia":
+        seppia_window_exit()
+
+    # Re-switch to an already-healthy seppia needs no VRAM headroom check.
+    skip_guard = False
+    if prof.get("engine") == "seppia":
+        try:
+            skip_guard = urllib.request.urlopen(
+                f"http://127.0.0.1:{int(prof.get('port') or 8090)}/v1/models", timeout=2).status == 200
+        except Exception:
+            skip_guard = False
+    if not skip_guard:
+        ok, msg = check_vram_guard(cfg, prof)
+        if not ok:
+            print(f"[BLOCKED] {msg}"); notify("AI-Switcher VRAM Guard", msg, "critical"); sys.exit(2)
+        print(f"[INFO] {msg}")
+    # Router auto-recovery must not race the switch (it would restart strata and
+    # stop the seppia unit mid-load); flag off for seppia windows.
+    if prof.get("engine") == "seppia":
+        seppia_window_enter()
 
     prev_id = get_running_llamacpp_profile(cfg)
     prev_files = resolve_model_files(cfg, profiles[prev_id]) if (prev_id and prev_id in profiles and prev_id != prof["id"]) else []
     if save_slot_cache(cfg): print("[CACHE] Saved active KV-cache slot snapshot before switch.")
+    seppia_units_stop()
     subprocess.run(["sudo", "systemctl", "stop", svc_llama, svc_strata, svc_heretic, svc_comfy], stderr=subprocess.DEVNULL)
     apply_gpu_hook(cfg, "active")
 
@@ -373,6 +499,58 @@ def main():
         subprocess.run(["sudo", "systemctl", "start", target_svc], check=True)
         time.sleep(3)
         subprocess.run(["systemctl", "is-active", target_svc])
+    elif prof.get("engine") == "seppia":
+        # Seppia: systemd USER unit on a dedicated port (default 8090). Wait until the
+        # OpenAI-compatible endpoint answers; cold model load can take ~60 s.
+        # On failure: roll back (unmask + flag restore + strata start) so the host
+        # never ends up with no GPU backend.
+        port_s = int(prof.get("port") or cfg.get("ports", {}).get("seppia", 8090))
+        unit_s = prof.get("seppia_unit") or "seppia"
+        ok_start = seppia_unit_ctl("start", unit_s)
+        ok = False
+        if ok_start:
+            for _ in range(240):
+                try:
+                    with urllib.request.urlopen(f"http://127.0.0.1:{port_s}/v1/models", timeout=1) as r:
+                        ok = (r.status == 200)
+                    if ok:
+                        break
+                except Exception:
+                    pass
+                time.sleep(0.5)
+        if ok:
+            print(f"[OK] Seppia ready on port {port_s} ({prof.get('desc', prof['id'])})")
+            # Base seppia = normal operation mode: restore the router
+            # auto-switch flag (a variant-to-variant switch must not leave the
+            # window flag stuck off). Strata units are stopped for seppia anyway,
+            # unmasking them is harmless.
+            if ok:
+                seppia_window_exit()
+        else:
+            print(f"[ERR] Seppia not ready on port {port_s} — rolling back to strata")
+            seppia_unit_ctl("stop", unit_s)
+            seppia_window_exit()
+            subprocess.run(["sudo", "-n", "/usr/bin/systemctl", "start", prof.get("fallback_service") or svc_strata], check=False)
+            sys.exit(1)
+    elif prof.get("engine") == "llamampere":
+        # llamAmpere: Ampere-tuned llama.cpp fork (own binary, own env + flags).
+        # Reuses the llamacpp unit file (single engine on port 8080 at a time),
+        # but with a minimal, proven flag set -- no --load-mode/--lazy-mode,
+        # no hardcoded KV type (profile flags carry -ctk/-ctv sjkvarn4).
+        files = resolve_model_files(cfg, prof)
+        if not files: print(f"Model not found for pattern: {prof.get('pattern', '')}"); sys.exit(1)
+        numa, numa_info = build_numa_prefix(cfg, files)
+        user = os.environ.get("SUDO_USER") or os.environ.get("USER") or "florian-knobel"
+        lam_bin = cfg.get("paths", {}).get("llamampere_bin", "/mnt/programme/Local_Ai/llamAmpere/build-sm86/bin/llama-server")
+        env_lines = "".join(f'Environment="{k}={v}"\n' for k, v in prof.get("env", {}).items())
+        unit = (f"[Unit]\nDescription=Local AI Server - {prof['desc']}\nAfter=network.target local-fs.target\nConflicts={svc_strata}.service\n\n"
+                f"[Service]\nType=simple\nUser={user}\n{env_lines}"
+                f"ExecStart={numa}{lam_bin} -m {files[0]} --host 127.0.0.1 --port {cfg['ports']['llamacpp']} --metrics {prof.get('flags', '')}\n"
+                f"Restart=on-failure\nRestartSec=5\n\n[Install]\nWantedBy=multi-user.target\n")
+        subprocess.run(["sudo", "tee", f"/etc/systemd/system/{svc_llama}.service"], input=unit, text=True, stdout=subprocess.DEVNULL, check=True)
+        subprocess.run(["sudo", "systemctl", "daemon-reload"], check=True)
+        subprocess.run(["sudo", "systemctl", "start", svc_llama], check=True)
+        print(f"[OK] Activated: {prof['desc']} (Port {cfg['ports']['llamacpp']}, NUMA: {numa_info})")
     else:
         files = resolve_model_files(cfg, prof)
         if not files: print(f"Model not found for pattern: {prof.get('pattern', '')}"); sys.exit(1)

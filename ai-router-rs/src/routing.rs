@@ -72,7 +72,8 @@ pub fn slugify(txt: &str) -> String {
 
 /// Backend port for a profile; any 'strata*' engine shares the Strata port.
 pub fn backend_port(cfg: &Config, profile: &Profile) -> u16 {
-    if profile.engine.to_lowercase().starts_with("strata") { cfg.ports.strata } else { cfg.ports.llamacpp }
+    if profile.port > 0 { profile.port }
+    else if profile.engine.to_lowercase().starts_with("strata") { cfg.ports.strata } else { cfg.ports.llamacpp }
 }
 
 /// ~3.5 chars per token over the serialized messages + tools (Python parity).
@@ -162,6 +163,12 @@ fn tcp_up(port: u16, timeout_ms: u64) -> bool {
 pub async fn active_profile_id(cfg: &Config) -> Option<String> {
     let strata_up = tcp_up(cfg.ports.strata, 50);
     let llama_up = tcp_up(cfg.ports.llamacpp, 50);
+    // Seppia runs as systemd user unit(s) on dedicated port(s) — port up means
+    // active. Check EVERY seppia profile port so heretic-on-seppia reports its
+    // own id instead of the first seppia profile's.
+    for p in cfg.profiles.iter().filter(|p| p.engine == "seppia" && p.port > 0) {
+        if tcp_up(p.port, 50) { return Some(p.id.clone()); }
+    }
     if !strata_up && !llama_up { return None; }
     let run = |args: Vec<String>| async move {
         tokio::time::timeout(std::time::Duration::from_millis(500), tokio::process::Command::new("systemctl").args(&args).output()).await.ok()
@@ -178,7 +185,7 @@ pub async fn active_profile_id(cfg: &Config) -> Option<String> {
         // llamacpp: match the service Description against profile desc/id
         let desc = run(vec!["show".into(), "-p".into(), "Description".into(), "--value".into(), svc]).await;
         for p in &cfg.profiles {
-            if p.engine == "llamacpp" && (!p.desc.is_empty() && desc.contains(&p.desc) || desc.to_lowercase().contains(&p.id.to_lowercase())) {
+            if matches!(p.engine.as_str(), "llamacpp" | "llamampere") && (!p.desc.is_empty() && desc.contains(&p.desc) || desc.to_lowercase().contains(&p.id.to_lowercase())) {
                 return Some(p.id.clone());
             }
         }

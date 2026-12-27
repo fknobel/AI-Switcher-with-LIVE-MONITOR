@@ -27,9 +27,14 @@ def slugify(txt):
     return re.sub(r'[^a-zA-Z0-9._-]+', '-', (txt or "unknown").strip()).strip('-').lower()[:48] or "unknown"
 
 def backend_port(cfg, profile):
-    """Resolve backend port for a profile; any 'strata*' engine shares the Strata port."""
-    eng = str((profile or {}).get("engine", "")).lower()
-    return cfg["ports"]["strata" if eng.startswith("strata") else "llamacpp"]
+    """Resolve backend port for a profile across Strata, Seppia (multi-port/version), llama.cpp and llamAmpere."""
+    prof = profile or {}
+    eng = str(prof.get("engine", "")).lower()
+    if eng.startswith("strata"):
+        return cfg["ports"]["strata"]
+    if eng == "seppia":
+        return int(prof.get("port") or cfg["ports"].get("seppia", 8090))
+    return int(prof.get("port") or cfg["ports"]["llamacpp"])
 
 def secure_temp_path(prefix, suffix):
     """Atomic temp path via mkstemp (fd closed immediately; caller writes/overwrites)."""
@@ -174,6 +179,11 @@ def get_active_profile_id(cfg):
     queried for services whose backend port is actually listening (saves 2-3
     subprocess spawns per request while idle). Trade-off: a service that is
     active but still loading (port not up yet) reports as None for that window."""
+    for p in cfg.get("profiles", []):
+        if str(p.get("engine", "")).lower() == "seppia":
+            sp_port = int(p.get("port") or cfg.get("ports", {}).get("seppia", 8090))
+            if _tcp_up(sp_port):
+                return p["id"]
     p_strata, p_llama = cfg["ports"]["strata"], cfg["ports"]["llamacpp"]
     strata_up, llama_up = _tcp_up(p_strata), _tcp_up(p_llama)
     if not strata_up and not llama_up: return None
@@ -182,18 +192,32 @@ def get_active_profile_id(cfg):
         svc = cfg["services"].get(svc_key)
         if not svc: continue
         try:
-            if subprocess.check_output(["systemctl", "is-active", svc], text=True, stderr=subprocess.DEVNULL, timeout=0.5).strip() != "active": continue
-            if eng_key == "strata_heretic": return "heretic-v3"
+            if subprocess.check_output(["systemctl", "is-active", svc], text=True, stderr=subprocess.DEVNULL, timeout=2.0).strip() != "active": continue
+            if eng_key == "strata_heretic": return "heretic-v3-strata"
             if eng_key == "strata": return "qwen4-strata"
-            desc = subprocess.check_output(["systemctl", "show", "-p", "Description", "--value", svc], text=True, timeout=0.5).strip()
+            desc = subprocess.check_output(["systemctl", "show", "-p", "Description", "--value", svc], text=True, timeout=2.0).strip()
             for p in cfg.get("profiles", []):
-                if p.get("engine") == "llamacpp" and ((p.get("desc") and p["desc"] in desc) or p["id"] in desc.lower()): return p["id"]
+                if str(p.get("engine", "")).lower() in ("llamacpp", "llamampere") and ((p.get("desc") and p["desc"] in desc) or p["id"] in desc.lower()):
+                    return p["id"]
+            # Fallback: inspect loaded model path via /props on llama port
+            try:
+                props = json.loads(urllib.request.urlopen(f"http://127.0.0.1:{p_llama}/props", timeout=0.5).read().decode("utf-8", errors="ignore"))
+                mpath = str(props.get("model_path") or "").lower()
+                if "llamampere" in mpath or "atx-ai4" in mpath:
+                    return "nemochonk-llamampere"
+                for p in cfg.get("profiles", []):
+                    if str(p.get("engine", "")).lower() in ("llamacpp", "llamampere") and p["id"].lower() in mpath:
+                        return p["id"]
+            except Exception:
+                pass
         except Exception: pass
     return None
 
 def detect_engine_model(cfg, target_port, req_body):
     """Determine backend engine name and normalized model slug for JSONL logging."""
-    engine = "strata" if target_port == cfg["ports"]["strata"] else "llamacpp"
+    active_id = get_active_profile_id(cfg) or ""
+    active_p = next((p for p in cfg.get("profiles", []) if p.get("id") == active_id), {})
+    engine = str(active_p.get("engine") or ("strata" if target_port == cfg["ports"]["strata"] else "llamacpp")).lower()
     model = get_active_profile_id(cfg) or ""
     if not model and req_body:
         try:

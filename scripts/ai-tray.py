@@ -3,7 +3,7 @@ import os, re, sys, time, json, fcntl, shutil, urllib.request, subprocess, threa
 gi.require_version("Gtk", "3.0")
 gi.require_version("AyatanaAppIndicator3", "0.1")
 from gi.repository import Gtk, GLib, AyatanaAppIndicator3
-from ai_config import load_config, save_config
+from ai_config import load_config, save_config, CONFIG_PATH
 import importlib, ai_settings_gui
 def open_settings_dialog(on_saved=None):
     importlib.reload(ai_settings_gui)
@@ -141,7 +141,12 @@ class AITrayApp:
             if p.get("engine") == "comfyui": continue
             if p.get("engine") == "strata" and not self.cfg["hardware"].get("strata_enabled", True):
                 continue
-            item = Gtk.MenuItem(label=p["label"])
+            lbl = p["label"]
+            ctx = int(p.get("max_context") or 0)
+            if ctx > 0 and not re.search(r'\b\d+k\b', lbl, re.IGNORECASE):
+                ctx_k = f"{ctx // 1024}k" if ctx >= 1024 else str(ctx)
+                lbl = f"{lbl} ({ctx_k})"
+            item = Gtk.MenuItem(label=lbl)
             item.connect("activate", self.on_switch, p["id"], p["badge"])
             m.append(item)
 
@@ -179,13 +184,13 @@ class AITrayApp:
                 cfg = load_config()
                 auto = cfg.get("automation", {})
                 if preset_name == "coding":
-                    subprocess.run([sys.executable, "/usr/local/bin/ai-switch", auto.get("fast_profile", "qwen4-strata")])
-                    subprocess.run([sys.executable, "/usr/local/bin/ai-switch", "embed-on"], stderr=subprocess.DEVNULL)
+                    subprocess.run(["sudo", "/usr/local/bin/ai-switch", auto.get("fast_profile", "seppia")])
+                    subprocess.run(["sudo", "/usr/local/bin/ai-switch", "embed-on"], stderr=subprocess.DEVNULL)
                 elif preset_name == "research":
-                    subprocess.run([sys.executable, "/usr/local/bin/ai-switch", auto.get("deep_profile", "gemma4-31b")])
-                    subprocess.run([sys.executable, "/usr/local/bin/ai-switch", "embed-on"], stderr=subprocess.DEVNULL)
+                    subprocess.run(["sudo", "/usr/local/bin/ai-switch", auto.get("deep_profile", "seppia")])
+                    subprocess.run(["sudo", "/usr/local/bin/ai-switch", "embed-on"], stderr=subprocess.DEVNULL)
                 elif preset_name == "gaming":
-                    subprocess.run([sys.executable, "/usr/local/bin/ai-switch", "off"])
+                    subprocess.run(["sudo", "/usr/local/bin/ai-switch", "off"])
                     helper = cfg.get("paths", {}).get("gpu_helper", "/usr/local/bin/gpu-tray-helper")
                     if os.path.exists(helper):
                         subprocess.run(["sudo", "-n", helper, "game"], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
@@ -201,7 +206,7 @@ class AITrayApp:
         self.ind.set_icon_full(ensure_svg(self.cfg["paths"]["icons_dir"], "...", "#f59e0b"), "Switching")
         def worker():
             try:
-                subprocess.run([sys.executable, "/usr/local/bin/ai-switch", mode])
+                subprocess.run(["sudo", "/usr/local/bin/ai-switch", mode])
             finally:
                 self.llama_samples.clear()
                 self.switching = False
@@ -235,6 +240,15 @@ class AITrayApp:
     def update_status(self):
         if self.switching: return True
         cfg = load_config()
+        # Rebuild the profile menu when config.json changed on disk (profiles
+        # added/edited outside the tray, e.g. config.json edits or ai-switch).
+        try:
+            _mt = os.path.getmtime(CONFIG_PATH)
+        except OSError:
+            _mt = None
+        if _mt != getattr(self, "_cfg_mtime", None):
+            self._cfg_mtime = _mt
+            self.build_menu()
         u, mu, mt, temp = get_gpu()
         if u is None:
             self.lbl_gpu.set_label("GPU: -- | VRAM: -- | --°C")
@@ -245,7 +259,39 @@ class AITrayApp:
         s_act = (subprocess.call(["systemctl", "is-active", "--quiet", cfg["services"]["strata"]]) == 0) or h_act
         l_act = subprocess.call(["systemctl", "is-active", "--quiet", cfg["services"]["llamacpp"]]) == 0
         c_act = subprocess.call(["systemctl", "is-active", "--quiet", cfg.get("services", {}).get("comfyui", "ai-comfyui")]) == 0
-        if s_act:
+        # Seppia runs as USER units — dynamically check all configured Seppia profiles/units
+        active_sp = None
+        for p in cfg.get("profiles", []):
+            if str(p.get("engine", "")).lower() == "seppia":
+                u_name = p.get("seppia_unit") or "seppia"
+                if subprocess.call(["systemctl", "--user", "is-active", "--quiet", u_name]) == 0:
+                    active_sp = p
+                    break
+        if active_sp:
+            port_s = int(active_sp.get("port") or cfg.get("ports", {}).get("seppia", 8090))
+            badge_s = active_sp.get("badge") or "SEP"
+            lbl_s = active_sp.get("label") or active_sp.get("id")
+            self.ind.set_icon_full(ensure_svg(cfg["paths"]["icons_dir"], badge_s, "#f59e0b"), badge_s)
+            self.lbl_model.set_label(f"Active: {lbl_s} (:{port_s})")
+            try:
+                st_sp = json.loads(urllib.request.urlopen(f"http://127.0.0.1:{port_s}/v1/stats", timeout=0.4).read().decode())
+                lr = st_sp.get("last_request") or {}
+                kv = st_sp.get("kv") or {}
+                if lr.get("generated_tokens"):
+                    self.lbl_tg.set_label(f"TG Last: {lr.get('decode_tok_s', 0):.1f} Tok/s | TTFT: {lr.get('ttft_s', 0):.2f}s")
+                    self.lbl_pp.set_label(f"PP Last: {lr.get('prefill_tok_s', 0):.1f} Tok/s")
+                else:
+                    self.lbl_tg.set_label("TG: Ready (waiting for request)")
+                    self.lbl_pp.set_label("PP: Ready")
+                if kv.get("max_tokens"):
+                    self.lbl_tok.set_label(f"KV: {int(kv.get('used_tokens') or 0):,} / {int(kv['max_tokens']):,} ({kv.get('format', '?')})")
+                else:
+                    self.lbl_tok.set_label(f"Ctx: {active_sp.get('max_context', 262144):,}")
+            except Exception:
+                self.lbl_tg.set_label("Engine: Seppia (starting / loading weights...)")
+                self.lbl_pp.set_label(f"Port: {port_s}")
+                self.lbl_tok.set_label("Tokens: --")
+        elif s_act:
             st = read_strata_stats(("/mnt/programme/Local_Ai/strata/repo/terminal/strata-heretic-v3-qwen4-35b-hybrid.log" if h_act else cfg["paths"]["strata_log"]))
             self.ind.set_icon_full(ensure_svg(cfg["paths"]["icons_dir"], "35XL", "#10b981"), "Strata")
             self.lbl_model.set_label("Active: Heretic v3 35B XL (Strata :8081)" if h_act else "Active: Qwen4-35B XL (Strata :8081)")
@@ -256,8 +302,10 @@ class AITrayApp:
                 self.lbl_tok.set_label(f"Tokens: In {st['in_tot']:,} ({st['in_new']:,} new) | Out {st['out']:,}")
         elif l_act:
             desc = subprocess.check_output(["systemctl", "show", "-p", "Description", "--value", cfg["services"]["llamacpp"]], text=True).strip()
-            badge = next((p["badge"] for p in cfg["profiles"] if p["desc"] in desc), "LLM")
-            self.ind.set_icon_full(ensure_svg(cfg["paths"]["icons_dir"], badge, "#3b82f6"), badge)
+            matched_p = next((p for p in cfg["profiles"] if p.get("desc") and p["desc"] in desc), {})
+            badge = matched_p.get("badge", "LLM")
+            b_color = "#06b6d4" if str(matched_p.get("engine", "")).lower() == "llamampere" else "#3b82f6"
+            self.ind.set_icon_full(ensure_svg(cfg["paths"]["icons_dir"], badge, b_color), badge)
             self.lbl_model.set_label(f"Active: {desc.replace('Local AI Server - ', '')}")
             try:
                 mtxt = urllib.request.urlopen(f"http://127.0.0.1:{cfg['ports']['llamacpp']}/metrics", timeout=0.5).read().decode()
