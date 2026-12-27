@@ -237,8 +237,8 @@ if __name__ == "__main__":
                 except Exception:
                     pass
 
-            for eng_key, eng_title in (("llamacpp", "llama.cpp"), ("llamampere", "llamAmpere")):
-                is_selected = (active_eng == eng_key) or (eng_key == "llamacpp" and active_eng not in ("llamampere", "seppia", "strata", "comfyui") and (m is not None or port_up))
+            for eng_key, eng_title in (("llamacpp", "llama.cpp"), ("llamampere", "llamAmpere"), ("glimmerturbo", "glimmer-turbo")):
+                is_selected = (active_eng == eng_key) or (eng_key == "llamacpp" and active_eng not in ("llamampere", "glimmerturbo", "seppia", "strata", "comfyui") and (m is not None or port_up))
                 if not is_selected or (m is None and not port_up):
                     fmt_block(eng_title, oom_msg if is_selected else "[offline]", [])
                 elif m is None and port_up:

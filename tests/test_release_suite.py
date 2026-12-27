@@ -67,15 +67,16 @@ class TestReleaseSuite(unittest.TestCase):
                 data = json.loads(r.read().decode())
                 ids = [m["id"] for m in data["data"]]
                 self.assertIn("auto-code", ids)
-                self.assertIn("qwen4-strata", ids)
-                self.assertIn("gemma4", ids)
-            with mock.patch.object(ai_router, "get_active_profile_id", side_effect=["qwen4-strata", "gemma4"]), \
+                self.assertIn("seppia", ids)
+                self.assertIn("glimmer-turbo", ids)
+                self.assertIn("cascade-3", ids)
+            with mock.patch.object(ai_router, "get_active_profile_id", side_effect=["seppia", "cascade-3"]), \
                  mock.patch.object(ai_router.RouterHandler, "is_up", return_value=True), \
                  mock.patch("subprocess.run", return_value=mock.Mock(returncode=0, stdout="", stderr="")) as m_sw:
                 handler = mock.Mock(spec=ai_router.RouterHandler)
-                ok, err, _ = ai_router.RouterHandler.ensure_requested_model(handler, cfg, json.dumps({"model": "gemma4"}).encode())
+                ok, err, _ = ai_router.RouterHandler.ensure_requested_model(handler, cfg, json.dumps({"model": "cascade-3"}).encode())
                 self.assertTrue(ok, err)
-                self.assertTrue(any("gemma4" in str(c) and "--no-ide-sync" in str(c) for c in m_sw.call_args_list))
+                self.assertTrue(any("cascade-3" in str(c) and "--no-ide-sync" in str(c) for c in m_sw.call_args_list))
         finally:
             srv.shutdown(); srv.server_close()
 
@@ -97,14 +98,14 @@ class TestReleaseSuite(unittest.TestCase):
 
     def test_08_model_aliases_resolution(self):
         cfg = ai_config.load_config()
-        self.assertEqual(ai_router.resolve_profile(cfg, "gpt-4o")[0]["id"], "gemma4")
-        self.assertEqual(ai_router.resolve_profile(cfg, "claude-3-7-sonnet")[0]["id"], "qwen4-strata")
-        self.assertEqual(ai_router.resolve_profile(cfg, "o3-mini")[0]["id"], "deepseek-r1")
+        self.assertEqual(ai_router.resolve_profile(cfg, "claude-3-7-sonnet")[0]["id"], "seppia")
+        self.assertEqual(ai_router.resolve_profile(cfg, "glimmer")[0]["id"], "glimmer-turbo")
+        self.assertEqual(ai_router.resolve_profile(cfg, "heretic")[0]["id"], "heretic-v3")
         self.assertIsNone(ai_router.resolve_profile(cfg, "Qwen4-35B-A3B-Custom-Unknown")[0])
 
     def test_09_context_overflow_fallback(self):
         cfg = ai_config.load_config()
-        self.assertEqual(cfg["automation"].get("fallback_profile"), "qwen4-strata")
+        self.assertEqual(cfg["automation"].get("fallback_profile"), "seppia")
         logs_mod = load_mod("ai_logs_view", os.path.join(BASE_DIR, "ai_logs_view.py"))
         sample = 'data: {"choices":[{"delta":{"content":"Hello"}}]}\ndata: {"choices":[{"delta":{"tool_calls":[{"function":{"name":"read_file","arguments":"{}"}}]}}]}\n'
         reply, tools = logs_mod._extract_reply(sample)
@@ -181,24 +182,22 @@ class TestReleaseSuite(unittest.TestCase):
 
     def test_16_smart_task_and_context_routing(self):
         cfg = ai_config.load_config()
-        # Short prompt on auto-code -> fast_profile (qwen4-strata)
+        # Short prompt on auto-code -> fast_profile (seppia)
         p_fast, r_fast = ai_router.resolve_profile(cfg, "auto-code", {"messages": [{"role": "user", "content": "Hello"}]})
-        self.assertEqual(p_fast["id"], "qwen4-strata")
+        self.assertEqual(p_fast["id"], "seppia")
         self.assertIn("fast", r_fast)
-        # fix06 spec: agentic tool catalogs must NOT force deep routing -- clients
-        # (Hermes, Cline, ...) attach tools + reasoning flags to EVERY request, so
-        # has_tools-based depth detection caused endless switch thrashing.
+        # fix06 spec: agentic tool catalogs must NOT force deep routing
         p_tools, r_tools = ai_router.resolve_profile(cfg, "auto-code", {"messages": [{"role": "user", "content": "Fix bug"}], "tools": [{"type": "function"}]})
-        self.assertEqual(p_tools["id"], "qwen4-strata")
+        self.assertEqual(p_tools["id"], "seppia")
         self.assertIn("fast", r_tools)
-        # Explicit task keyword -> deep_profile (gemma4-31b)
+        # Explicit task keyword -> deep_profile
         p_deep, r_deep = ai_router.resolve_profile(cfg, "auto-code", {"messages": [{"role": "user", "content": "Refactor this module"}]})
-        self.assertEqual(p_deep["id"], cfg["automation"].get("deep_profile", "qwen4-strata"))
+        self.assertEqual(p_deep["id"], cfg["automation"].get("deep_profile", "seppia"))
         self.assertIn("deep", r_deep)
-        # Proactive context overflow on deepseek-r1 (16k max) -> long_context_profile (gpt120b)
-        huge_payload = {"messages": [{"role": "user", "content": "x" * 70000}]}
-        p_lc, r_lc = ai_router.resolve_profile(cfg, "deepseek-r1", huge_payload)
-        self.assertEqual(p_lc["id"], "gpt120b")
+        # Proactive context overflow on cascade-3 (128k max) -> long_context_profile (seppia 262k)
+        huge_payload = {"messages": [{"role": "user", "content": "x" * 600000}]}
+        p_lc, r_lc = ai_router.resolve_profile(cfg, "cascade-3", huge_payload)
+        self.assertEqual(p_lc["id"], "seppia")
         self.assertIn("Context-Auto-Route", r_lc)
 
     def test_17_slot_cache_save_and_prune(self):
@@ -401,6 +400,15 @@ class TestReleaseSuite(unittest.TestCase):
         self.assertEqual(st["port"], 59999)
         self.assertFalse(st["up"])
         self.assertFalse(st["svc_active"])
+
+
+    def test_29_glimmerturbo_and_vision_ports(self):
+        cfg = ai_config.load_config()
+        self.assertEqual(cfg["ports"].get("seppia_vision"), 8093)
+        gt = next((p for p in cfg["profiles"] if p["id"] == "glimmer-turbo"), None)
+        self.assertIsNotNone(gt)
+        self.assertEqual(gt.get("engine"), "glimmerturbo")
+        self.assertEqual(gt.get("max_context"), 524288)
 
 if __name__ == "__main__":
     unittest.main(verbosity=2)

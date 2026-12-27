@@ -277,7 +277,7 @@ def get_running_llamacpp_profile(cfg):
             return None
         desc = subprocess.check_output(["systemctl", "show", "-p", "Description", "--value", svc], text=True, timeout=1).strip()
         for p in cfg.get("profiles", []):
-            if str(p.get("engine", "")).lower() in ("llamacpp", "llamampere") and (p["desc"] in desc or p["id"] in desc.lower()):
+            if str(p.get("engine", "")).lower() in ("llamacpp", "llamampere", "glimmerturbo") and (p["desc"] in desc or p["id"] in desc.lower()):
                 return p["id"]
     except Exception:
         pass
@@ -401,7 +401,7 @@ def main():
 
     if mode == "preload":
         target = args[1] if len(args) > 1 else "all"
-        targets = [p for p in cfg.get("profiles", []) if str(p.get("engine", "")).lower() in ("llamacpp", "llamampere") and (target == "all" or p["id"] == target)]
+        targets = [p for p in cfg.get("profiles", []) if str(p.get("engine", "")).lower() in ("llamacpp", "llamampere", "glimmerturbo") and (target == "all" or p["id"] == target)]
         if not targets: print(f"No GGUF profile matched: {target}"); sys.exit(1)
         for p in targets:
             files = resolve_model_files(cfg, p)
@@ -565,6 +565,23 @@ def main():
         subprocess.run(["sudo", "tee", f"/etc/systemd/system/{svc_llama}.service"], input=unit, text=True, stdout=subprocess.DEVNULL, check=True)
         subprocess.run(["sudo", "systemctl", "daemon-reload"], check=True)
         subprocess.run(["sudo", "systemctl", "start", svc_llama], check=True)
+    elif prof.get("engine") == "glimmerturbo":
+        # glimmer-turbo: patched llama.cpp fork with tree-speculation kernels
+        # for Muse-Glimmer (own binary). Reuses the llamacpp unit (port 8080);
+        # tree/env knobs come from the profile env dict (run.sh parity).
+        files = resolve_model_files(cfg, prof)
+        if not files: print(f"Model not found for pattern: {prof.get('pattern', '')}"); sys.exit(1)
+        numa, numa_info = build_numa_prefix(cfg, files)
+        user = os.environ.get("SUDO_USER") or os.environ.get("USER") or "florian-knobel"
+        gt_bin = cfg.get("paths", {}).get("glimmerturbo_bin", "/mnt/programme/Local_Ai/glimmer-turbo/llama.cpp/build/bin/llama-server")
+        env_lines = "".join(f'Environment="{k}={v}"\n' for k, v in prof.get("env", {}).items())
+        unit = (f"[Unit]\nDescription=Local AI Server - {prof['desc']}\nAfter=network.target local-fs.target\nConflicts={svc_strata}.service\n\n"
+                f"[Service]\nType=simple\nUser={user}\n{env_lines}"
+                f"ExecStart={numa}{gt_bin} -m {files[0]} --host 127.0.0.1 --port {cfg['ports']['llamacpp']} {prof.get('flags', '')}\n"
+                f"Restart=on-failure\nRestartSec=5\n\n[Install]\nWantedBy=multi-user.target\n")
+        subprocess.run(["sudo", "tee", f"/etc/systemd/system/{svc_llama}.service"], input=unit, text=True, stdout=subprocess.DEVNULL, check=True)
+        subprocess.run(["sudo", "systemctl", "daemon-reload"], check=True)
+        subprocess.run(["sudo", "systemctl", "start", svc_llama], check=True)
         print(f"[OK] Activated: {prof['desc']} (Port {cfg['ports']['llamacpp']}, NUMA: {numa_info})")
     else:
         files = resolve_model_files(cfg, prof)
@@ -587,7 +604,11 @@ def main():
             if dfiles:
                 d_ngl = int(prof.get("draft_ngl", 99))
                 d_max = int(prof.get("draft_max", 8))
-                draft_arg = f"-md {dfiles[0]} -ngld {d_ngl} --draft-max {d_max} "
+                # Auto-detect: current llama.cpp renamed --draft-max to --spec-draft-n-max;
+                # older builds only know the old name. Pick what the target binary offers.
+                _h = subprocess.run([cfg["paths"]["llama_bin"], "--help"], capture_output=True, text=True, timeout=30).stdout
+                _flag = "--spec-draft-n-max" if "--spec-draft-n-max" in _h else ("--draft-max" if "--draft-max" in _h else "--spec-draft-n-max")
+                draft_arg = f"-md {dfiles[0]} -ngld {d_ngl} {_flag} {d_max} "
         slot_dir = get_slot_cache_dir(cfg)
         os.makedirs(slot_dir, exist_ok=True)
         user = os.environ.get("SUDO_USER") or os.environ.get("USER") or "florian-knobel"
