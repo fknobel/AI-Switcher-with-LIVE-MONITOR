@@ -77,10 +77,18 @@ impl Drop for VisionRestoreGuard {
         let st = self.st.clone();
         let prev = self.prev_model.clone();
         tokio::spawn(async move {
-            tokio::time::sleep(std::time::Duration::from_millis(1200)).await;
-            if st.active.load(Ordering::Relaxed) == 0 && !prev.is_empty() && prev != "vision" {
-                let req = Some(serde_json::to_vec(&json!({"model": prev})).unwrap());
-                let _ = switching::ensure_requested_model(&st, req, false, "Vision-Restore").await;
+            if prev.is_empty() || prev == "vision" { return; }
+            for _ in 0..120 {
+                tokio::time::sleep(std::time::Duration::from_millis(250)).await;
+                if st.active.load(Ordering::Relaxed) == 0 {
+                    break;
+                }
+            }
+            eprintln!("[VISION-RESTORE] Switching back to previous profile: {}", prev);
+            let req = Some(serde_json::to_vec(&json!({"model": prev})).unwrap());
+            let (ok, err, _) = switching::ensure_requested_model(&st, req, false, "Vision-Restore").await;
+            if !ok {
+                eprintln!("[VISION-RESTORE] Failed: {}", err);
             }
         });
     }
