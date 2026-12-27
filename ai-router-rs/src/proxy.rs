@@ -67,6 +67,31 @@ impl Drop for StreamGuard {
     }
 }
 
+/// Restores the previously active AI-Switcher profile after a one-shot vision request finishes.
+pub struct VisionRestoreGuard {
+    pub st: Arc<AppState>,
+    pub prev_model: String,
+}
+impl Drop for VisionRestoreGuard {
+    fn drop(&mut self) {
+        let st = self.st.clone();
+        let prev = self.prev_model.clone();
+        tokio::spawn(async move {
+            tokio::time::sleep(std::time::Duration::from_millis(1200)).await;
+            if st.active.load(Ordering::Relaxed) == 0 && !prev.is_empty() && prev != "vision" {
+                let req = Some(serde_json::to_vec(&json!({"model": prev})).unwrap());
+                let _ = switching::ensure_requested_model(&st, req, false, "Vision-Restore").await;
+            }
+        });
+    }
+}
+
+fn has_vision_content(raw_body: Option<&[u8]>) -> bool {
+    let Some(b) = raw_body else { return false; };
+    let s = String::from_utf8_lossy(b);
+    s.contains("\"image_url\"") || s.contains("\"input_image\"") || s.contains("data:image/")
+}
+
 /// S5: hop headers never forwarded to the backend (Python _HOP_HEADERS parity).
 const HOP_HEADERS: [&str; 12] = ["host", "content-length", "connection", "proxy-connection",
     "proxy-authorization", "proxy-authenticate", "te", "trailer", "transfer-encoding",
@@ -88,7 +113,23 @@ pub async fn forward(st: &Arc<AppState>, method: &str, path: &str, body: Option<
     if body.is_some() {
         parsed = serde_json::from_slice(body.as_deref().unwrap()).ok();
     }
-    let model = parsed.as_ref().and_then(|v| v.get("model")).and_then(|m| m.as_str()).unwrap_or("").to_string();
+    let mut model = parsed.as_ref().and_then(|v| v.get("model")).and_then(|m| m.as_str()).unwrap_or("").to_string();
+    let mut vision_restore: Option<VisionRestoreGuard> = None;
+    if method == "POST" && force_port.is_none() && has_vision_content(body.as_deref()) {
+        if let Some(v_prof) = cfg.profiles.iter().find(|p| p.id == "vision").cloned() {
+            let prev = routing::active_profile_id(&cfg).await.unwrap_or_else(|| cfg.automation.fallback_profile.clone());
+            if prev != "vision" {
+                let v_req = Some(serde_json::to_vec(&json!({"model": "vision"})).unwrap());
+                let (v_ok, _, _) = switching::ensure_requested_model(st, v_req, false, "Vision-Auto-Switch").await;
+                if v_ok {
+                    model = v_prof.id.clone();
+                    vision_restore = Some(VisionRestoreGuard { st: st.clone(), prev_model: prev });
+                }
+            } else {
+                model = v_prof.id.clone();
+            }
+        }
+    }
     let route_port = force_port.or_else(|| if !model.is_empty() {
         routing::resolve_profile(&cfg, &model, parsed.as_ref()).0.map(|p| routing::backend_port(&cfg, &p))
     } else { None });
@@ -138,7 +179,7 @@ pub async fn forward(st: &Arc<AppState>, method: &str, path: &str, body: Option<
         h.insert(axum::http::header::CONTENT_LENGTH, HeaderValue::from_str(&data.len().to_string()).unwrap());
         return (status, h, Body::from(data)).into_response();
     }
-    handle_response(st, method, path, &body, is_anthropic, fwd, guard, target_port, up, t0, since).await
+    handle_response(st, method, path, &body, is_anthropic, fwd, guard, vision_restore, target_port, up, t0, since).await
 }
 
 /// Build + send the backend request (S5 header relay; default content-type).
@@ -190,13 +231,13 @@ async fn try_context_fallback(st: &Arc<AppState>, method: &str, path: &str, body
     if !ok { return None; }
     let port = routing::backend_port(&cfg, &fb_prof);
     let up2 = send_once(st, method, path, body, fwd, port).await.ok()?;
-    Some(handle_response(st, method, path, body, is_anthropic, fwd, guard, port, up2, t0, since).await)
+    Some(handle_response(st, method, path, body, is_anthropic, fwd, guard, None, port, up2, t0, since).await)
 }
 
 /// Response half of forward(): buffered error pass-through, Anthropic envelope,
 /// streaming relay with tee-logging (former forward tail; S4 guard carried).
 #[allow(clippy::too_many_arguments)]
-async fn handle_response(st: &Arc<AppState>, method: &str, path: &str, body: &Option<Vec<u8>>, is_anthropic: bool, _fwd: Option<&axum::http::HeaderMap>, guard: Option<StreamGuard>, target_port: u16, up: reqwest::Response, t0: Instant, since: i64) -> Response {
+async fn handle_response(st: &Arc<AppState>, method: &str, path: &str, body: &Option<Vec<u8>>, is_anthropic: bool, _fwd: Option<&axum::http::HeaderMap>, guard: Option<StreamGuard>, vision_restore: Option<VisionRestoreGuard>, target_port: u16, up: reqwest::Response, t0: Instant, since: i64) -> Response {
     let cfg = st.cfg.get();
     let do_log = method == "POST" && cfg.logging.enabled && !cfg.logging.log_dir.is_empty();
     let status = StatusCode::from_u16(up.status().as_u16()).unwrap_or(StatusCode::BAD_GATEWAY);
@@ -238,7 +279,7 @@ async fn handle_response(st: &Arc<AppState>, method: &str, path: &str, body: &Op
     hdrs.remove("transfer-encoding");
     hdrs.remove("connection");
     if !do_log {
-        return (status, hdrs, Body::from_stream(LogSignal { inner: stream, tx: None, _guard: guard })).into_response();
+        return (status, hdrs, Body::from_stream(LogSignal { inner: stream, tx: None, _guard: guard, _vision_restore: vision_restore })).into_response();
     }
     let buf = Arc::new(std::sync::Mutex::new(Vec::new()));
     let (buf2, st_c, cfg_c) = (buf.clone(), st.clone(), cfg.clone());
@@ -255,7 +296,7 @@ async fn handle_response(st: &Arc<AppState>, method: &str, path: &str, body: &Op
         r
     });
     let (tx, rx) = tokio::sync::oneshot::channel::<()>();
-    let sig = LogSignal { inner: relay, tx: Some(tx), _guard: guard };
+    let sig = LogSignal { inner: relay, tx: Some(tx), _guard: guard, _vision_restore: vision_restore };
     tokio::spawn(async move {
         let _ = rx.await; // fires on stream end OR early drop of the body
         let data = buf2.lock().unwrap().clone();
@@ -274,6 +315,7 @@ struct LogSignal<S> {
     inner: S,
     tx: Option<tokio::sync::oneshot::Sender<()>>,
     _guard: Option<StreamGuard>,
+    _vision_restore: Option<VisionRestoreGuard>,
 }
 
 impl<S: futures::Stream + Unpin> futures::Stream for LogSignal<S> {
