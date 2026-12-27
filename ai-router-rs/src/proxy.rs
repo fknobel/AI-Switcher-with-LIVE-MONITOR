@@ -88,8 +88,14 @@ impl Drop for VisionRestoreGuard {
 
 fn has_vision_content(raw_body: Option<&[u8]>) -> bool {
     let Some(b) = raw_body else { return false; };
-    let s = String::from_utf8_lossy(b);
-    s.contains("\"image_url\"") || s.contains("\"input_image\"") || s.contains("data:image/")
+    let Ok(v) = serde_json::from_slice::<Value>(b) else { return false; };
+    if let Some(msgs) = v.get("messages").and_then(|m| m.as_array()) {
+        if let Some(last) = msgs.last() {
+            let s = last.to_string();
+            return s.contains("\"image_url\"") || s.contains("\"input_image\"") || s.contains("data:image/");
+        }
+    }
+    false
 }
 
 /// S5: hop headers never forwarded to the backend (Python _HOP_HEADERS parity).
