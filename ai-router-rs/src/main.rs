@@ -55,7 +55,7 @@ fn mutate_chat_body(body: Option<Vec<u8>>) -> Option<Vec<u8>> {
     if v.get("stream").and_then(|s| s.as_bool()).unwrap_or(false) && v.get("stream_options").is_none() {
         v["stream_options"] = json!({"include_usage": true});
     }
-    if ["qwen4-strata", "auto-code", "heretic-v3"].contains(&model.as_str()) {
+    if ["qwen4-strata", "auto-code", "heretic-v3", "seppia"].contains(&model.as_str()) {
         let mut ctk = v.get("chat_template_kwargs").and_then(|c| c.as_object()).cloned().unwrap_or_default();
         ctk.entry("preserve_thinking".to_string()).or_insert(json!(false));
         v["chat_template_kwargs"] = Value::Object(ctk);
@@ -104,6 +104,7 @@ fn models_response(st: &Arc<AppState>) -> Response {
     if cfg.automation.smart_task_routing {
         data.insert(0, json!({"id": "auto-code", "object": "model", "owned_by": "ai-router", "description": "Smart Task & Context Auto-Router"}));
     }
+    data.insert(0, json!({"id": "active", "object": "model", "owned_by": "ai-router", "description": "Follow active AI-Switcher model"}));
     json_response(StatusCode::OK, &serde_json::to_string(&json!({"object": "list", "data": data})).unwrap())
 }
 

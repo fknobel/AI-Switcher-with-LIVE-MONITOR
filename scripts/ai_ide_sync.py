@@ -103,7 +103,8 @@ def sync_hermes_config(profile_id, max_ctx):
         with open(h_cfg, "r", encoding="utf-8") as f:
             txt = f.read()
         orig = txt
-        txt = re.sub(r'(?m)^(\s*default:\s*).*$', lambda m: f"{m.group(1)}{profile_id}", txt, count=1)
+        if not re.search(r'(?m)^\s*default:\s*(active|current)\s*$', txt):
+            txt = re.sub(r'(?m)^(\s*default:\s*).*$', lambda m: f"{m.group(1)}{profile_id}", txt, count=1)
         if max_ctx and int(max_ctx) > 0:
             txt = re.sub(r'(?m)^(\s*context_length:\s*).*$', lambda m: f"{m.group(1)}{int(max_ctx)}", txt, count=1)
         if txt != orig:
