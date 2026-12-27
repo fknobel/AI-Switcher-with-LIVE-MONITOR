@@ -16,8 +16,8 @@ def _extract_ctx(prof):
     m = re.search(r'-c\s+(\d+)', prof.get("flags", ""))
     if m:
         raw = int(m.group(1))
-        return min(105000, int(raw * 0.82))
-    return 105000 if prof.get("engine") == "strata" else 65536
+        return int(raw * 0.88)
+    return int(prof.get("max_context", 262144) * 0.88)
 
 def detect_active_profile(cfg):
     for key, svc in [("strata", cfg["services"]["strata"]), ("llamacpp", cfg["services"]["llamacpp"])]:
@@ -91,6 +91,27 @@ def sync_continue(cfg):
     with open(yaml_path, "w", encoding="utf-8") as f:
         f.write("\n".join(lines) + "\n")
     return f"Continue: {len(cfg.get('profiles', []))} Profile -> {yaml_path}"
+
+
+def sync_hermes_config(profile_id, max_ctx):
+    """Keep ~/.hermes/config.yaml model.default and context_length synced with active AI-Switcher profile."""
+    import re
+    h_cfg = os.path.expanduser("~/.hermes/config.yaml")
+    if not os.path.exists(h_cfg):
+        return None
+    try:
+        with open(h_cfg, "r", encoding="utf-8") as f:
+            txt = f.read()
+        orig = txt
+        txt = re.sub(r'(?m)^(\s*default:\s*).*$', lambda m: f"{m.group(1)}{profile_id}", txt, count=1)
+        if max_ctx and int(max_ctx) > 0:
+            txt = re.sub(r'(?m)^(\s*context_length:\s*).*$', lambda m: f"{m.group(1)}{int(max_ctx)}", txt, count=1)
+        if txt != orig:
+            with open(h_cfg, "w", encoding="utf-8") as f:
+                f.write(txt)
+        return f"Hermes: {profile_id} ({int(max_ctx):,})"
+    except Exception:
+        return None
 
 def sync_all_ides():
     cfg = load_config()

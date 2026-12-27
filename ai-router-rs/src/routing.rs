@@ -96,6 +96,37 @@ pub fn resolve_profile(cfg: &Config, model_name: &str, payload: Option<&Value>) 
     let mut target: Option<Profile> = None;
     let mut reason = String::new();
 
+    // 0. Virtual 'active' / 'current' alias: follow whatever model AI-Switcher currently has loaded.
+    if q == "active" || q == "current" {
+        let mut active_id: Option<String> = None;
+        for p in cfg.profiles.iter().filter(|p| p.engine == "seppia" && p.port > 0) {
+            if tcp_up(p.port, 50) { active_id = Some(p.id.clone()); break; }
+        }
+        if active_id.is_none() {
+            let p_strata = cfg.ports.strata;
+            let p_llama = cfg.ports.llamacpp;
+            if tcp_up(p_strata, 50) {
+                if let Ok(o) = std::process::Command::new("systemctl").args(["is-active", cfg.services.0.get("strata_heretic").map(|s| s.as_str()).unwrap_or("heretic-strata")]).output() {
+                    if String::from_utf8_lossy(&o.stdout).trim() == "active" { active_id = Some("heretic-v3-strata".to_string()); }
+                }
+                if active_id.is_none() { active_id = Some("qwen4-strata".to_string()); }
+            } else if tcp_up(p_llama, 50) {
+                if let Ok(o) = std::process::Command::new("systemctl").args(["show", "-p", "Description", "--value", cfg.services.0.get("llamacpp").map(|s| s.as_str()).unwrap_or("qwen4")]).output() {
+                    let desc = String::from_utf8_lossy(&o.stdout).trim().to_string();
+                    for p in &cfg.profiles {
+                        if matches!(p.engine.as_str(), "llamacpp" | "llamampere") && ((!p.desc.is_empty() && desc.contains(&p.desc)) || desc.to_lowercase().contains(&p.id.to_lowercase())) {
+                            active_id = Some(p.id.clone());
+                            break;
+                        }
+                    }
+                }
+            }
+        }
+        let chosen_id = active_id.unwrap_or_else(|| auto.fallback_profile.clone());
+        target = by_id.iter().find(|(id, _)| *id == chosen_id.to_lowercase()).map(|(_, p)| (*p).clone());
+        reason = "Follow active AI-Switcher model".to_string();
+    }
+
     // 1. Virtual smart-routing aliases: depth from explicit task keywords only.
     if (q == "auto" || q == "auto-code") && auto.smart_task_routing {
         let mut last_txt = String::new();

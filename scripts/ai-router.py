@@ -124,6 +124,10 @@ def resolve_profile(cfg, model_name, payload_obj=None):
     reason = ""
     target = None
 
+    if q in ("active", "current"):
+        aid = get_active_profile_id(cfg) or cfg.get("automation", {}).get("fallback_profile", "seppia")
+        return by_id.get(aid.lower()), "Follow active AI-Switcher model"
+
     # 1. Virtual smart-routing aliases ('auto', 'auto-code')
     if q in ("auto", "auto-code") and auto.get("smart_task_routing", True):
         # Depth = explicit task keywords ONLY. Agentic clients (Hermes, Cline,

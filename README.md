@@ -5,6 +5,7 @@
 - **Switch & VRAM Guard Hardening (`ai-switch`):** Fixed `seppia.* serve` process matching (`seppia-v085`) and dynamic `seppia_units_stop()` multi-unit cleanup before VRAM checks; tightened switch polling (`0.25s`/`0.5s`) and restored `--draft-max` speculative flag handling.
 - **Live-Monitor v1.24 (`ai-monitor.py`):** Displays all five engine blocks (`Strata`, `Seppia` multi-port, `llama.cpp`, `llamAmpere`, `Ideogram`) simultaneously with dedicated status, `Loading weights...` state, and live `TG`/`PP`/`KV-Cache` telemetry.
 - **Tray Applet (`ai-tray.py`):** Fixed SVG XML namespace rendering, added dynamic multi-unit Seppia `/v1/stats` telemetry, distinct `llamAmpere` badge coloring, and automatic context-size labels (`(64k)`, `(128k)`, `(256k)`, `(384k)`) for all menu entries.
+- **Dynamic `active` Alias & Hermes Config Sync (`ai-router-rs`, `ai-router.py`, `ai_ide_sync.py`):** Added virtual `active`/`current` model resolution (follows whichever model AI-Switcher currently has loaded without triggering a switch) and automatic `~/.hermes/config.yaml` (`default` + `context_length`) synchronization on switch.
 - **Benchmark Suite (`scripts/bench_mistral5_nano.py`):** Added multi-engine streaming benchmark comparing TTFT, 4k prefill (`PP Tok/s`), decode (`TG Tok/s`), VRAM, and `Tok/W` efficiency across Seppia v0.8.5 (`76.7 Tok/s` avg, `828 Tok/s` PP), llamAmpere (`70.9 Tok/s` avg, `0.370 Tok/W`), and llama.cpp.
 
 ## What's New in v2.0.0 (Rust Router Production Cutover)
