@@ -142,8 +142,23 @@ def seppia_unit_ctl(action, unit="seppia"):
 
 
 def seppia_units_stop():
-    """Stop ALL configured seppia user units; missing/inactive units are fine."""
-    units = {"seppia", "seppia-heretic", "seppia-mistral5"}
+    """Stop ALL configured and running seppia user units; missing/inactive units are fine."""
+    import pwd
+    units = {"seppia", "seppia-heretic", "seppia-mistral5", "seppia-vision"}
+    user = os.environ.get("SUDO_USER") or os.environ.get("USER") or "florian-knobel"
+    try:
+        uid = pwd.getpwnam(user).pw_uid
+        r = subprocess.run(["sudo", "-u", user, "env",
+                            f"XDG_RUNTIME_DIR=/run/user/{uid}",
+                            f"DBUS_SESSION_BUS_ADDRESS=unix:path=/run/user/{uid}/bus",
+                            "systemctl", "--user", "list-units", "seppia*", "--no-legend", "--plain"],
+                           capture_output=True, text=True)
+        for line in r.stdout.splitlines():
+            parts = line.split()
+            if parts and parts[0].startswith("seppia"):
+                units.add(parts[0].removesuffix(".service"))
+    except Exception:
+        pass
     try:
         for pr in load_config().get("profiles", []):
             if str(pr.get("engine", "")).lower() == "seppia" and pr.get("seppia_unit"):
