@@ -1,5 +1,11 @@
 # AI-Switcher with LIVE-MONITOR (`v2.1.0`)
 
+## What's New in v2.2.0 (glimmer-turbo Support, Draft-Flag Auto-Detection & Multi-Engine Sync)
+
+- **glimmer-turbo Engine Support:** Native backend switching in `ai-switch` with custom binary path, environment variables (`TREE`, `SPEC_TREE_*`), and live telemetry in `ai-monitor.py`.
+- **Draft-Flag Auto-Detection:** `ai-switch` checks `llama-server --help` automatically to choose between `--spec-draft-n-max` and `--draft-max`.
+- **Multi-Engine & Port Consistency:** Added `seppia_vision` (`8093`), updated `Seppia v0.8.6` metadata, aligned `sync_github.sh`, and verified **29/29 automated tests**.
+
 ## What's New in v2.1.0 (Multi-Engine Support: llamAmpere + Seppia v0.8.5, Live-Monitor v1.24 & Tray Context Labels)
 - **Multi-Engine Parity (`ai-router-rs`, `ai-switch`, `ai-router.py`):** Extended `routing::active_profile_id` in Rust (`ai-router-rs/src/routing.rs`) and Python fallback router to recognize `llamampere` alongside `llamacpp`, `strata`, and parallel `Seppia` versions (`v0.7.0` on `:8090`/`:8091` + isolated `v0.8.5` on `:8092`). Eliminates auto-recovery switch loops on `llamAmpere` profiles.
 - **Switch & VRAM Guard Hardening (`ai-switch`):** Fixed `seppia.* serve` process matching (`seppia-v085`) and dynamic `seppia_units_stop()` multi-unit cleanup before VRAM checks; tightened switch polling (`0.25s`/`0.5s`) and restored `--draft-max` speculative flag handling.
@@ -156,7 +162,7 @@ ideogram-gen "cyberpunk workstation in a rainy neon alley, photorealistic"
 * **Modern GTK3 Control Center (`ai_config.py` & `ai_settings_gui.py`):** Dark-card GTK3 interface (`HeaderBar` + `StackSwitcher`) to manage model profiles, GGUF paths, badges, ports, CPU threads, NUMA binding, IDE auto-sync, and logging settings in `~/.config/ai-switcher/config.json`.
 * **Automatic VS Code IDE Sync (`ai_ide_sync.py`):** Keeps **Cline** (`state.vscdb`) and **Continue** (`~/.continue/config.yaml`) synchronized with timestamped backups.
 * **Desktop System-Tray & Live Terminal Monitor (`ai-tray.py` & `ai-monitor.py`):** 1-click **Workflow Presets** (`Coding Mode`, `Deep Research Mode`, `Gaming Mode`), dynamic SVG badges, and a 0.8s CLI dashboard showing live `Tok/W` efficiency, NUMA locality / single-socket UMA status, and KV-cache utilization.
-* **Automated Pre-Release Test Suite (`tests/test_release_suite.py`):** **25/25 automated tests** covering syntax, schema migration, single/multi-socket topology detection, smart task/context routing, KV-cache slot snapshots, CPU embeddings, VRAM guard, and energy analytics.
+* **Automated Pre-Release Test Suite (`tests/test_release_suite.py`):** **29/29 automated tests** covering syntax, schema migration, single/multi-socket topology detection, smart task/context routing, KV-cache slot snapshots, CPU embeddings, VRAM guard, and energy analytics.
 
 ## Reference Benchmarks (RTX 3090 24 GB @ 330W / 1800 MHz / P0 Mem)
 
