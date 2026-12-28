@@ -1,5 +1,10 @@
 # AI-Switcher with LIVE-MONITOR (`v2.1.0`)
 
+## What's New in v2.2.1 (glimmer-turbo Router Detection & Live-Monitor v1.25)
+
+- **Rust Router Engine Detection (`ai-router-rs`):** Added `"glimmerturbo"` to active backend detection and `pub port: u16` to `Profile`, preventing backend restart loops on consecutive Cline/Hermes turns.
+- **Live-Monitor v1.25 (`ai-monitor.py`):** Added `/health` + `/slots` fallback when `/metrics` is disabled (`HTTP 501`) and `n_prompt_tokens` KV-cache parsing so `glimmer-turbo` reports `Ready (Idle)` / `⚡ GENERATING...` and live KV utilization immediately.
+
 ## What's New in v2.2.0 (glimmer-turbo Support, Draft-Flag Auto-Detection & Multi-Engine Sync)
 
 - **glimmer-turbo Engine Support:** Native backend switching in `ai-switch` with custom binary path, environment variables (`TREE`, `SPEC_TREE_*`), and live telemetry in `ai-monitor.py`.

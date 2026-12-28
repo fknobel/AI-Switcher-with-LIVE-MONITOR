@@ -1,6 +1,6 @@
 #!/usr/bin/env python3
 """
-Real-time terminal dashboard for AI-Switcher (v1.24).
+Real-time terminal dashboard for AI-Switcher (v1.25).
 Displays GPU metrics, live Tok/W efficiency, NUMA memory locality (or single-socket UMA),
 KV-cache occupancy, active router/embedding states, model-switch events, and
 Ideogram 4.6 / ComfyUI image-engine status (on-demand service, session tracking).
@@ -91,7 +91,7 @@ def get_llama_kv_info(port):
     """Query llama.cpp /slots and /props to calculate active KV-cache utilization."""
     slots = fetch_json(f"http://127.0.0.1:{port}/slots")
     if not isinstance(slots, list) or not slots: return None
-    used = sum(int(s.get("n_past", 0) or len(s.get("cache_tokens", []))) for s in slots)
+    used = sum(int(s.get("n_past", 0) or s.get("n_prompt_tokens", 0) or len(s.get("cache_tokens", []))) for s in slots)
     total = sum(int(s.get("n_ctx", 0)) for s in slots)
     active = sum(1 for s in slots if s.get("is_processing"))
     if total <= 0:
@@ -161,7 +161,7 @@ if __name__ == "__main__":
             sw_tag = ""
             if last_switch and time.time() - last_switch[0] < 60:
                 sw_tag = f" | switch: {last_switch[1]} -> {last_switch[2]} ({time.time() - last_switch[0]:.0f}s ago)"
-            print(f"=== AI LIVE-MONITOR v1.24 ({time.strftime('%H:%M:%S')}) [{r_str}{sw_tag}] ===")
+            print(f"=== AI LIVE-MONITOR v1.25 ({time.strftime('%H:%M:%S')}) [{r_str}{sw_tag}] ===")
             print(f"GPU: {gpu_util}% | VRAM: {mem_mb} MiB | {temp_c}°C | {watts:.0f}W | {get_numa_locality_status(cfg)}\n")
 
             if is_port_open(p_strata):
@@ -242,7 +242,18 @@ if __name__ == "__main__":
                 if not is_selected or (m is None and not port_up):
                     fmt_block(eng_title, oom_msg if is_selected else "[offline]", [])
                 elif m is None and port_up:
-                    fmt_block(eng_title, "Loading weights...", [])
+                    h = fetch_json(f"http://127.0.0.1:{p_llama}/health")
+                    if isinstance(h, dict) and h.get("status") == "ok":
+                        kv = get_llama_kv_info(p_llama)
+                        is_gen = (kv and kv["active_slots"] > 0) or gpu_util > 25
+                        st_txt = "⚡ GENERATING..." if is_gen else "Ready (Idle)"
+                        fb_lines = []
+                        if kv and kv["total"] > 0:
+                            warn = " [! >85% Context-Limit]" if kv["pct"] >= 85.0 else ""
+                            fb_lines.append(f"KV-Cache  : {kv['used']:,} / {kv['total']:,} Tokens ({kv['pct']}%){warn} | Slots: {kv['active_slots']}/{kv['slots']}")
+                        fmt_block(eng_title, st_txt, fb_lines)
+                    else:
+                        fmt_block(eng_title, "Loading weights...", [])
                 else:
                     g_tok, g_sec, p_tok, p_sec = m
                     now = time.time()
