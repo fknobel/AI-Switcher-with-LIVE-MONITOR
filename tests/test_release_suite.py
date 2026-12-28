@@ -195,7 +195,7 @@ class TestReleaseSuite(unittest.TestCase):
         self.assertEqual(p_deep["id"], cfg["automation"].get("deep_profile", "seppia"))
         self.assertIn("deep", r_deep)
         # Proactive context overflow on cascade-3 (128k max) -> long_context_profile (seppia 262k)
-        huge_payload = {"messages": [{"role": "user", "content": "x" * 750000}]}
+        huge_payload = {"messages": [{"role": "user", "content": "x" * 1200000}]}
         p_lc, r_lc = ai_router.resolve_profile(cfg, "cascade-3", huge_payload)
         self.assertEqual(p_lc["id"], "seppia")
         self.assertIn("Context-Auto-Route", r_lc)
