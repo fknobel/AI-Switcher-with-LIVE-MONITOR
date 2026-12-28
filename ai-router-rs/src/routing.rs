@@ -114,7 +114,7 @@ pub fn resolve_profile(cfg: &Config, model_name: &str, payload: Option<&Value>) 
                 if let Ok(o) = std::process::Command::new("systemctl").args(["show", "-p", "Description", "--value", cfg.services.0.get("llamacpp").map(|s| s.as_str()).unwrap_or("qwen4")]).output() {
                     let desc = String::from_utf8_lossy(&o.stdout).trim().to_string();
                     for p in &cfg.profiles {
-                        if matches!(p.engine.as_str(), "llamacpp" | "llamampere") && ((!p.desc.is_empty() && desc.contains(&p.desc)) || desc.to_lowercase().contains(&p.id.to_lowercase())) {
+                        if matches!(p.engine.as_str(), "llamacpp" | "llamampere" | "glimmerturbo") && ((!p.desc.is_empty() && desc.contains(&p.desc)) || desc.to_lowercase().contains(&p.id.to_lowercase())) {
                             active_id = Some(p.id.clone());
                             break;
                         }
@@ -216,7 +216,7 @@ pub async fn active_profile_id(cfg: &Config) -> Option<String> {
         // llamacpp: match the service Description against profile desc/id
         let desc = run(vec!["show".into(), "-p".into(), "Description".into(), "--value".into(), svc]).await;
         for p in &cfg.profiles {
-            if matches!(p.engine.as_str(), "llamacpp" | "llamampere") && (!p.desc.is_empty() && desc.contains(&p.desc) || desc.to_lowercase().contains(&p.id.to_lowercase())) {
+            if matches!(p.engine.as_str(), "llamacpp" | "llamampere" | "glimmerturbo") && (!p.desc.is_empty() && desc.contains(&p.desc) || desc.to_lowercase().contains(&p.id.to_lowercase())) {
                 return Some(p.id.clone());
             }
         }

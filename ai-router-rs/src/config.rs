@@ -16,6 +16,7 @@ pub struct Profile {
     #[serde(default)] pub pattern: String,
     #[serde(default)] pub desc: String,
     #[serde(default)] pub flags: String,
+    #[serde(default)] pub port: u16,
 }
 
 #[derive(Clone, Debug, Default, Deserialize, Serialize)]
