@@ -195,7 +195,7 @@ class TestReleaseSuite(unittest.TestCase):
         self.assertEqual(p_deep["id"], cfg["automation"].get("deep_profile", "seppia"))
         self.assertIn("deep", r_deep)
         # Proactive context overflow on cascade-3 (128k max) -> long_context_profile (seppia 262k)
-        huge_payload = {"messages": [{"role": "user", "content": "x" * 600000}]}
+        huge_payload = {"messages": [{"role": "user", "content": "x" * 750000}]}
         p_lc, r_lc = ai_router.resolve_profile(cfg, "cascade-3", huge_payload)
         self.assertEqual(p_lc["id"], "seppia")
         self.assertIn("Context-Auto-Route", r_lc)
@@ -390,7 +390,7 @@ class TestReleaseSuite(unittest.TestCase):
         with open(mpath) as f:
             msrc = f.read()
         py_compile.compile(mpath, cfile=os.path.join(tempfile.mkdtemp(), "ai-monitor.pyc"), doraise=True)
-        for needle in ("v1.24", "Ideogram 4.6", "get_comfy_status", "tcp_up",
+        for needle in ("v1.25", "Ideogram 4.6", "get_comfy_status", "tcp_up",
                        "last_switch", "comfy_last", "switch:"):
             self.assertIn(needle, msrc)
         # Offline functional test: ComfyUI status with unreachable port + missing unit
